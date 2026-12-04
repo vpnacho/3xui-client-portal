@@ -1374,6 +1374,22 @@ class XuiService {
     };
   }
 
+  /**
+   * Extract the online email list from the paged client list response.
+   * `GET /panel/api/clients/list/paged` (3x-ui v3.12.0+) returns
+   * `obj.summary.online` which is an array of email strings or objects with
+   * an `.email` field.
+   */
+  #extractOnlineFromPagedList(payload) {
+    const summary = payload?.obj?.summary;
+    const online = summary?.online;
+    if (!Array.isArray(online)) return null;
+    return online
+      .map((entry) => (typeof entry === 'string' ? entry : entry?.email))
+      .filter((entry) => typeof entry === 'string' && entry.trim() !== '')
+      .map((entry) => entry.trim());
+  }
+
   /** Emails currently connected to the panel (cached briefly). */
   async getOnlineEmails() {
     if (this.onlineCache && this.onlineCache.expiresAt > Date.now()) {
@@ -1383,15 +1399,29 @@ class XuiService {
 
     this.onlinePromise = (async () => {
       let payload;
-      // Try the standard inbounds route first; on 404/403, fallback to clients route.
+      // Try the standard inbounds route first; on 404/403, fallback to clients route,
+      // then to the paged list endpoint (3x-ui v3.12.0).
       if (this._onlineApiPath === null) {
-        // Not yet cached: probe both routes and remember which one works.
+        // Not yet cached: probe routes in order and remember which one works.
         payload = await this.#requestPost404Null('/panel/api/inbounds/onlines');
         if (payload === null) {
           payload = await this.#requestPost404Null('/panel/api/clients/onlines');
           if (payload === null) {
-            // Both endpoints are unsupported/forbidden — degrade to empty set.
-            this._onlineApiPath = '';
+            // Both POST endpoints are unsupported/forbidden — try the paged GET list
+            // (3x-ui v3.12.0 exposes online emails in obj.summary.online).
+            const pagedPath = '/panel/api/clients/list/paged?page=1&pageSize=1';
+            try {
+              payload = await this.#request(pagedPath, { method: 'GET' });
+            } catch {
+              payload = null;
+            }
+            if (payload !== null && this.#extractOnlineFromPagedList(payload) !== null) {
+              this._onlineApiPath = pagedPath;
+            } else {
+              // All three endpoints failed — degrade to empty set.
+              this._onlineApiPath = '';
+              payload = null;
+            }
           } else {
             this._onlineApiPath = '/panel/api/clients/onlines';
           }
@@ -1399,24 +1429,31 @@ class XuiService {
           this._onlineApiPath = '/panel/api/inbounds/onlines';
         }
       } else if (this._onlineApiPath === '') {
-        // Both endpoints were previously found unsupported — return empty.
+        // All endpoints were previously found unsupported — return empty.
         payload = null;
       } else {
         // Use the cached working path directly.
-        payload = await this.#request(this._onlineApiPath, { method: 'POST' });
+        const isGet = this._onlineApiPath.startsWith('/panel/api/clients/list/paged');
+        payload = await this.#request(this._onlineApiPath, { method: isGet ? 'GET' : 'POST' });
       }
 
       let list = [];
       if (payload !== null) {
-        const obj = payload.obj;
-        if (Array.isArray(obj)) list = obj;
-        else if (obj && typeof obj === 'object') list = Object.keys(obj);
-        else if (typeof obj === 'string' && obj.trim() !== '') {
-          try {
-            const parsed = JSON.parse(obj);
-            if (Array.isArray(parsed)) list = parsed;
-          } catch {
-            list = obj.split(',').map((entry) => entry.trim());
+        // Paged list response: extract from obj.summary.online.
+        const pagedOnline = this.#extractOnlineFromPagedList(payload);
+        if (pagedOnline !== null) {
+          list = pagedOnline;
+        } else {
+          const obj = payload.obj;
+          if (Array.isArray(obj)) list = obj;
+          else if (obj && typeof obj === 'object') list = Object.keys(obj);
+          else if (typeof obj === 'string' && obj.trim() !== '') {
+            try {
+              const parsed = JSON.parse(obj);
+              if (Array.isArray(parsed)) list = parsed;
+            } catch {
+              list = obj.split(',').map((entry) => entry.trim());
+            }
           }
         }
       }

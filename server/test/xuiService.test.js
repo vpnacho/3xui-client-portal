@@ -1049,3 +1049,162 @@ test('PANEL_TIMEOUT_MS env var is used as the default timeout', () => {
   });
   assert.equal(xui.timeoutMs, 7777, 'constructor timeoutMs is stored');
 });
+
+// ---- v3.12.0 paged-list online fallback tests (Task 3a) -----------------------
+
+/**
+ * Build a fetch stub where BOTH /inbounds/onlines and /clients/onlines return
+ * 403, but GET /panel/api/clients/list/paged returns a summary with an online
+ * email array — the v3.12.0 fallback path.
+ */
+function makePagedOnlineFetchImpl({ onlineEmails = ['@VPNacho'] } = {}) {
+  const calledPaths = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+    calledPaths.push(`${method} ${target}`);
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      return new Response(JSON.stringify({ success: true, obj: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    // Both POST onlines routes return 403 (v3.12.0 behaviour).
+    if (
+      target.endsWith('/panel/api/inbounds/onlines') ||
+      target.endsWith('/panel/api/clients/onlines')
+    ) {
+      return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain' } });
+    }
+    // The paged list GET returns summary.online with the configured emails.
+    if (target.includes('/panel/api/clients/list/paged')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          obj: {
+            clients: [],
+            summary: { online: onlineEmails, total: onlineEmails.length },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ success: false }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  return { fetchImpl, calledPaths };
+}
+
+test('v3.12.0: 403 on /clients/onlines falls back to /clients/list/paged (obj.summary.online), marks @VPNacho online, caches path', async () => {
+  const { fetchImpl, calledPaths } = makePagedOnlineFetchImpl({ onlineEmails: ['@VPNacho'] });
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const emails = await xui.getOnlineEmails();
+
+  // The paged fallback must have surfaced the online email.
+  assert.ok(emails.has('@VPNacho'), 'must include @VPNacho from obj.summary.online');
+
+  // isClientOnline must agree (case-insensitive).
+  assert.equal(await xui.isClientOnline('@VPNacho'), true, 'isClientOnline must return true for @VPNacho');
+  assert.equal(await xui.isClientOnline('@vpnacho'), true, 'isClientOnline must be case-insensitive');
+  assert.equal(await xui.isClientOnline('someone@else.com'), false, 'unlisted email must be false');
+
+  // Both POST routes were tried first.
+  assert.ok(
+    calledPaths.some((p) => p.includes('/panel/api/inbounds/onlines')),
+    'must have tried /inbounds/onlines first',
+  );
+  assert.ok(
+    calledPaths.some((p) => p.includes('/panel/api/clients/onlines')),
+    'must have tried /clients/onlines second',
+  );
+  // The paged GET was used as the final fallback.
+  assert.ok(
+    calledPaths.some((p) => p.includes('/panel/api/clients/list/paged')),
+    'must have fallen back to /clients/list/paged',
+  );
+
+  // Working path must be cached so subsequent polls skip the two failed probes.
+  assert.ok(
+    xui._onlineApiPath.includes('/panel/api/clients/list/paged'),
+    `_onlineApiPath must point to the paged route, got: ${xui._onlineApiPath}`,
+  );
+});
+
+test('v3.12.0: second getOnlineEmails call reuses cached paged path without re-probing failed routes', async () => {
+  const { fetchImpl, calledPaths } = makePagedOnlineFetchImpl({ onlineEmails: ['@VPNacho'] });
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  // First call: probes all three in order.
+  await xui.getOnlineEmails();
+  const lengthAfterFirst = calledPaths.length;
+
+  // Expire the online cache to force a real second fetch.
+  if (xui.onlineCache) xui.onlineCache.expiresAt = 0;
+
+  // Second call: must only hit the paged endpoint, not the two 403 routes.
+  await xui.getOnlineEmails();
+  const newCalls = calledPaths.slice(lengthAfterFirst);
+
+  assert.ok(
+    !newCalls.some((p) => p.includes('/panel/api/inbounds/onlines')),
+    'must not re-probe /inbounds/onlines after path is cached',
+  );
+  assert.ok(
+    !newCalls.some((p) => p.includes('/panel/api/clients/onlines')),
+    'must not re-probe /clients/onlines after path is cached',
+  );
+  assert.ok(
+    newCalls.some((p) => p.includes('/panel/api/clients/list/paged')),
+    'must reuse the cached paged path on the second call',
+  );
+
+  // Email is still correct on the second call.
+  const emails = await xui.getOnlineEmails();
+  assert.ok(emails.has('@VPNacho'), '@VPNacho must still be online on the second call');
+});
+
+test('v3.12.0: obj.summary.online supports objects with .email field (mixed array)', async () => {
+  // Some panel builds may return objects instead of plain strings in summary.online.
+  const { fetchImpl } = makePagedOnlineFetchImpl({
+    onlineEmails: [{ email: 'mixed@example.com' }, 'plain@example.com'],
+  });
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const emails = await xui.getOnlineEmails();
+  assert.ok(emails.has('mixed@example.com'), 'object entry with .email must be extracted');
+  assert.ok(emails.has('plain@example.com'), 'plain string entry must be included');
+});
