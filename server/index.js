@@ -252,26 +252,36 @@ app.get(
     }
 
     let online = false;
+    // `connections` is the total number of currently online clients across the
+    // entire panel, as reported by POST /panel/api/clients/onlines.  It is not
+    // the unique-IP count from the historical log.
+    let connections = 0;
     let geo = { connections: 0, countries: [] };
+
     // Collect every distinct email attached to this subscription across all
-    // inbounds, so a multi-inbound setup reports the correct online state and
-    // aggregated IPs rather than only looking at the first email found.
+    // inbounds, so a multi-inbound setup reports the correct online state.
     const emailsToCheck = Array.isArray(client.allEmails) && client.allEmails.length > 0
       ? client.allEmails
       : [client.email].filter(Boolean);
 
+    // Single call to the authoritative online-clients endpoint.  getOnlineCount()
+    // also populates the onlineCache used by isClientOnline() below, so both
+    // calls share the same upstream response within ONLINE_TTL_MS.
+    connections = await xui.getOnlineCount();
+
+    // This client is online if ANY of its emails appears in the onlines list.
+    // isClientOnline() reads from the cache populated by getOnlineCount() above.
     try {
-      // Online if ANY of the client's emails is in the onlines list.
       const onlineResults = await Promise.all(emailsToCheck.map((e) => xui.isClientOnline(e)));
       online = onlineResults.some(Boolean);
     } catch {
       online = false;
     }
-    // The IP log is historical, so the country breakdown is still meaningful
-    // while the client is offline. Both calls are cheap and cached.
+
+    // The IP log is historical; the country breakdown is still meaningful while
+    // the client is offline.  Failure here must not hide the online state.
     try {
       const ipLists = await Promise.all(emailsToCheck.map((e) => xui.getClientIps(e)));
-      // Flatten and deduplicate all IPs before passing to summarizeCountries.
       const allIps = [...new Set(ipLists.flat())];
       geo = summarizeCountries(allIps);
     } catch {
@@ -282,7 +292,7 @@ app.get(
     return res.json({
       ...toPublicClient(client, token),
       online,
-      connections: geo.connections,
+      connections,
       countries: geo.countries,
     });
   }),

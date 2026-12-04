@@ -1540,6 +1540,71 @@ class XuiService {
   }
 
   /**
+   * Total number of currently connected clients across the entire panel,
+   * sourced directly from `POST /panel/api/clients/onlines` (3x-ui v3.12.0+).
+   *
+   * This is the same endpoint the official 3x-ui admin frontend uses. The
+   * response `obj` is a plain array of email strings; its length is the count.
+   *
+   * Throws `XuiError` (code `XUI_ONLINES_UNAVAILABLE`) when the endpoint is
+   * unreachable, returns a non-200 status, or the response schema is
+   * unrecognised — so the caller always knows whether the value is real.
+   *
+   * Also populates `onlineCache` as a side-effect so a concurrent
+   * `isClientOnline` call within the same TTL window is served from cache.
+   */
+  async getOnlineCount() {
+    // Re-use a cached result that is still fresh.
+    if (this.onlineCache && this.onlineCache.expiresAt > Date.now()) {
+      return this.onlineCache.emails.size;
+    }
+    // Share an in-flight request (started by a concurrent getOnlineEmails call).
+    if (this.onlinePromise) {
+      try {
+        const emails = await this.onlinePromise;
+        return emails.size;
+      } catch (err) {
+        throw new XuiError(
+          `Online-clients endpoint unavailable: ${err.message}`,
+          { status: 502, code: 'XUI_ONLINES_UNAVAILABLE', cause: err },
+        );
+      }
+    }
+
+    // Single, authoritative endpoint for 3x-ui v3.12.0.
+    // POST /panel/api/clients/onlines — no request body required.
+    // Response: { success: true, obj: ["email1", "email2", ...] }
+    let payload;
+    try {
+      payload = await this.#request('/panel/api/clients/onlines', { method: 'POST' });
+    } catch (err) {
+      throw new XuiError(
+        `Online-clients endpoint unavailable: ${err.message}`,
+        { status: 502, code: 'XUI_ONLINES_UNAVAILABLE', cause: err },
+      );
+    }
+
+    const obj = payload?.obj;
+    if (!Array.isArray(obj)) {
+      throw new XuiError(
+        `Unexpected response schema from /panel/api/clients/onlines: obj is ${typeof obj}`,
+        { status: 502, code: 'XUI_ONLINES_UNAVAILABLE' },
+      );
+    }
+
+    // Populate the shared email cache so isClientOnline() can answer without a
+    // second request during the same ONLINE_TTL_MS window.
+    const emails = new Set(
+      obj
+        .map((entry) => (typeof entry === 'string' ? entry : entry?.email))
+        .filter((e) => typeof e === 'string' && e !== ''),
+    );
+    this.onlineCache = { emails, expiresAt: Date.now() + ONLINE_TTL_MS };
+
+    return emails.size;
+  }
+
+  /**
    * Raw IP log for one client. Never returned by the HTTP layer: the caller
    * aggregates it into per-country counts first.
    */
