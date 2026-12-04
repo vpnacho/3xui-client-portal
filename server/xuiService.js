@@ -1574,15 +1574,13 @@ class XuiService {
     // Single, authoritative endpoint for 3x-ui v3.12.0.
     // POST /panel/api/clients/onlines — no request body required.
     // Response: { success: true, obj: ["email1", "email2", ...] }
-    let payload;
-    try {
-      payload = await this.#request('/panel/api/clients/onlines', { method: 'POST' });
-    } catch (err) {
-      throw new XuiError(
-        `Online-clients endpoint unavailable: ${err.message}`,
-        { status: 502, code: 'XUI_ONLINES_UNAVAILABLE', cause: err },
-      );
-    }
+    //
+    // #request handles login, CSRF, session expiry and one auth-retry
+    // automatically — no separate auth handling is needed here.  Any
+    // persistent auth failure propagates as the original XuiError so the
+    // caller receives the real reason (XUI_AUTH_FAILED, XUI_SESSION_EXPIRED,
+    // XUI_NETWORK_ERROR, …) instead of a generic ONLINES_UNAVAILABLE.
+    const payload = await this.#request('/panel/api/clients/onlines', { method: 'POST' });
 
     const obj = payload?.obj;
     if (!Array.isArray(obj)) {
