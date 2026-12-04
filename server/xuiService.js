@@ -991,6 +991,27 @@ class XuiService {
           });
         }
         await this.login();
+        // login() calls #refreshAuthenticatedCsrf() internally, but that
+        // method silently swallows failures (e.g. /panel/clients returns a
+        // redirect or is otherwise unreachable).  If csrfToken is still empty
+        // after login, attempt one explicit refresh here before retrying: a
+        // POST without a CSRF token is rejected with 403 by 3x-ui v3.12.0,
+        // which would look identical to another session-expiry and loop back
+        // into this branch with retryOnAuth:false → XUI_SESSION_EXPIRED.
+        if (!this.csrfToken) {
+          await this.#refreshAuthenticatedCsrf();
+          // If /panel/clients was also unreachable and csrfToken is still
+          // absent, a POST retry would fail with 403 and surface as
+          // XUI_SESSION_EXPIRED — which is misleading.  Throw a clearer error
+          // so the operator knows CSRF refresh is the actual problem.
+          if (!this.csrfToken) {
+            throw new XuiError(
+              'Panel re-login succeeded but CSRF token could not be refreshed; ' +
+                'POST requests require a valid CSRF token (3x-ui v3.12.0)',
+              { status: 502, code: 'XUI_SESSION_EXPIRED' },
+            );
+          }
+        }
         return this.#request(path, { retryOnAuth: false, method });
       }
 
