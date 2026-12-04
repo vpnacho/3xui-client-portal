@@ -18,7 +18,9 @@ const https = require('node:https');
  * The service never exposes panel credentials or data of other clients.
  */
 
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = Number(process.env.PANEL_TIMEOUT_MS) > 0
+  ? Number(process.env.PANEL_TIMEOUT_MS)
+  : 20_000;
 /**
  * A subscription token must be an exact panel `subId`: letters, digits, dash
  * and underscore, 6-64 chars. Emails (`@`), whitespace and anything else are
@@ -902,67 +904,112 @@ class XuiService {
     }
     if (this.csrfToken) headers['X-CSRF-Token'] = this.csrfToken;
 
-    const response = await this.fetchImpl(`${this.panelUrl}${path}`, {
-      method,
-      headers,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    // Attempt up to 2 times; retry once after 250 ms on transient failures
+    // (network error, timeout, 5xx response, or malformed JSON).
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
 
-    if (response.status === 401 || response.status === 403) {
-      this.cookies.clear();
-      if (!retryOnAuth) {
-        throw new XuiError('Panel session expired', {
+      let response;
+      try {
+        response = await this.fetchImpl(`${this.panelUrl}${path}`, {
+          method,
+          headers,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
+      } catch (err) {
+        // Network / timeout throw — transient, retry once.
+        lastError = new XuiError('Panel request failed (network error)', {
           status: 502,
-          code: 'XUI_SESSION_EXPIRED',
+          code: 'XUI_NETWORK_ERROR',
+          cause: err,
+        });
+        continue;
+      }
+
+      // Auth errors trigger re-login (not a simple retry).
+      if (response.status === 401 || response.status === 403) {
+        this.cookies.clear();
+        if (!retryOnAuth) {
+          throw new XuiError('Panel session expired', {
+            status: 502,
+            code: 'XUI_SESSION_EXPIRED',
+          });
+        }
+        await this.login();
+        return this.#request(path, { retryOnAuth: false, method });
+      }
+
+      // 5xx — transient, retry once.
+      if (response.status >= 500) {
+        lastError = new XuiError(`Panel request failed with HTTP ${response.status}`, {
+          status: 502,
+          code: 'XUI_HTTP_ERROR',
+        });
+        continue;
+      }
+
+      if (!response.ok) {
+        // Deterministic 4xx — do not retry.
+        throw new XuiError(`Panel request failed with HTTP ${response.status}`, {
+          status: 502,
+          code: 'XUI_HTTP_ERROR',
         });
       }
-      await this.login();
-      return this.#request(path, { retryOnAuth: false, method });
+
+      this.#storeCookies(response);
+
+      let payload;
+      try {
+        payload = await response.json();
+      } catch (error) {
+        // Invalid JSON — could be a momentary hiccup, retry once.
+        lastError = new XuiError('Panel returned invalid JSON', {
+          status: 502,
+          code: 'XUI_BAD_JSON',
+          cause: error,
+        });
+        continue;
+      }
+
+      if (!payload || payload.success === false) {
+        throw new XuiError('Panel request was rejected', {
+          status: 502,
+          code: 'XUI_REJECTED',
+        });
+      }
+      return payload;
     }
 
-    if (!response.ok) {
-      throw new XuiError(`Panel request failed with HTTP ${response.status}`, {
-        status: 502,
-        code: 'XUI_HTTP_ERROR',
-      });
-    }
-
-    this.#storeCookies(response);
-
-    let payload;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      throw new XuiError('Panel returned invalid JSON', {
-        status: 502,
-        code: 'XUI_BAD_JSON',
-        cause: error,
-      });
-    }
-    if (!payload || payload.success === false) {
-      throw new XuiError('Panel request was rejected', {
-        status: 502,
-        code: 'XUI_REJECTED',
-      });
-    }
-    return payload;
+    // Both attempts exhausted — surface the last transient error.
+    throw lastError || new XuiError('Panel request failed', { status: 502, code: 'XUI_ERROR' });
   }
 
   /**
    * Helper for fallback routes: tries the primary path with POST, and if it
-   * returns HTTP 404, returns `null` instead of throwing. All other errors
-   * (401, 403, 500...) propagate normally. Used for endpoint discovery: if the
-   * standard route doesn't exist, the caller knows to try the alternate route.
+   * returns HTTP 404 or HTTP 403, returns `null` instead of throwing. These
+   * status codes indicate the endpoint is either absent or forbidden on this
+   * panel build, so the caller should try the alternate route. All other errors
+   * (500, network errors) propagate normally.
+   *
+   * Note: a 403 on a probe endpoint causes `#request` to attempt re-login; if
+   * the endpoint is still 403 after that, `#request` throws `XUI_SESSION_EXPIRED`
+   * — we treat that as the same "forbidden endpoint" signal here.
    */
   async #requestPost404Null(path, options) {
     try {
       return await this.#request(path, { ...options, method: 'POST' });
     } catch (error) {
       if (error instanceof XuiError && error.status === 502) {
+        const code = error.code;
+        // Session expired after re-login retry means the endpoint itself is 403.
+        if (code === 'XUI_SESSION_EXPIRED') return null;
         // Extract the HTTP status from the message: "Panel request failed with HTTP 404"
         const match = String(error.message || '').match(/HTTP (\d{3})/);
-        if (match && Number(match[1]) === 404) return null;
+        if (match && (Number(match[1]) === 404 || Number(match[1]) === 403)) return null;
       }
       throw error;
     }
@@ -1336,31 +1383,41 @@ class XuiService {
 
     this.onlinePromise = (async () => {
       let payload;
-      // Try the standard inbounds route first; on 404, fallback to clients route.
+      // Try the standard inbounds route first; on 404/403, fallback to clients route.
       if (this._onlineApiPath === null) {
         // Not yet cached: probe both routes and remember which one works.
         payload = await this.#requestPost404Null('/panel/api/inbounds/onlines');
         if (payload === null) {
-          payload = await this.#request('/panel/api/clients/onlines', { method: 'POST' });
-          this._onlineApiPath = '/panel/api/clients/onlines';
+          payload = await this.#requestPost404Null('/panel/api/clients/onlines');
+          if (payload === null) {
+            // Both endpoints are unsupported/forbidden — degrade to empty set.
+            this._onlineApiPath = '';
+          } else {
+            this._onlineApiPath = '/panel/api/clients/onlines';
+          }
         } else {
           this._onlineApiPath = '/panel/api/inbounds/onlines';
         }
+      } else if (this._onlineApiPath === '') {
+        // Both endpoints were previously found unsupported — return empty.
+        payload = null;
       } else {
         // Use the cached working path directly.
         payload = await this.#request(this._onlineApiPath, { method: 'POST' });
       }
 
       let list = [];
-      const obj = payload.obj;
-      if (Array.isArray(obj)) list = obj;
-      else if (obj && typeof obj === 'object') list = Object.keys(obj);
-      else if (typeof obj === 'string' && obj.trim() !== '') {
-        try {
-          const parsed = JSON.parse(obj);
-          if (Array.isArray(parsed)) list = parsed;
-        } catch {
-          list = obj.split(',').map((entry) => entry.trim());
+      if (payload !== null) {
+        const obj = payload.obj;
+        if (Array.isArray(obj)) list = obj;
+        else if (obj && typeof obj === 'object') list = Object.keys(obj);
+        else if (typeof obj === 'string' && obj.trim() !== '') {
+          try {
+            const parsed = JSON.parse(obj);
+            if (Array.isArray(parsed)) list = parsed;
+          } catch {
+            list = obj.split(',').map((entry) => entry.trim());
+          }
         }
       }
 
@@ -1418,14 +1475,21 @@ class XuiService {
             `/panel/api/inbounds/clientIps/${encoded}`,
           );
           if (payload === null) {
-            payload = await this.#request(
+            payload = await this.#requestPost404Null(
               `/panel/api/clients/ips/${encoded}`,
-              { method: 'POST' },
             );
-            this._ipsApiPrefix = '/panel/api/clients/ips';
+            if (payload === null) {
+              // Both endpoints unsupported/forbidden — degrade to empty.
+              this._ipsApiPrefix = '';
+            } else {
+              this._ipsApiPrefix = '/panel/api/clients/ips';
+            }
           } else {
             this._ipsApiPrefix = '/panel/api/inbounds/clientIps';
           }
+        } else if (this._ipsApiPrefix === '') {
+          // Both endpoints were previously found unsupported.
+          payload = null;
         } else {
           payload = await this.#request(
             `${this._ipsApiPrefix}/${encoded}`,
@@ -1433,7 +1497,7 @@ class XuiService {
           );
         }
 
-        const obj = payload.obj ?? payload;
+        const obj = payload != null ? (payload.obj ?? payload) : null;
         if (Array.isArray(obj)) {
           // Object-array format: [{ ip, time, node }] or plain string array.
           ips = obj.map((entry) => {

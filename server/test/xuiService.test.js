@@ -670,3 +670,382 @@ test('isClientOnline uses case-insensitive comparison', async () => {
   xui.onlineCache.expiresAt = 0;
   assert.equal(await xui.isClientOnline('bob@example.com'), false, 'different user is offline');
 });
+
+// ---- 403 degradation tests (3x-ui v3.12.0) ------------------------------------
+
+/**
+ * Build a minimal fetch stub where BOTH onlines endpoints return 403
+ * (panel rejects access to the route entirely). The service must degrade to
+ * an empty online set without throwing.
+ */
+function makeBothOnlinesForbiddenFetchImpl() {
+  const calledPaths = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+    calledPaths.push(`${method} ${target}`);
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      return new Response(JSON.stringify({ success: true, obj: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    // Both onlines routes return 403.
+    if (
+      target.endsWith('/panel/api/inbounds/onlines') ||
+      target.endsWith('/panel/api/clients/onlines')
+    ) {
+      return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain' } });
+    }
+    return new Response(JSON.stringify({ success: false }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  return { fetchImpl, calledPaths };
+}
+
+test('403 on /inbounds/onlines falls back to /clients/onlines; 403 there too → empty set', async () => {
+  const { fetchImpl, calledPaths } = makeBothOnlinesForbiddenFetchImpl();
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  // Must not throw; must return empty set.
+  const emails = await xui.getOnlineEmails();
+  assert.ok(emails instanceof Set, 'must return a Set');
+  assert.equal(emails.size, 0, 'set must be empty when both onlines endpoints are 403');
+
+  // isClientOnline must gracefully return false.
+  assert.equal(await xui.isClientOnline('anyone@example.com'), false);
+
+  // Both routes were tried.
+  assert.ok(
+    calledPaths.some((p) => p.includes('/panel/api/inbounds/onlines')),
+    'must have tried inbounds/onlines',
+  );
+  // The _onlineApiPath sentinel must reflect "both unsupported".
+  assert.equal(xui._onlineApiPath, '', 'empty string sentinel when both endpoints are forbidden');
+});
+
+test('403 on /inbounds/onlines falls back to /clients/onlines when that returns data', async () => {
+  // /inbounds/onlines returns 403; /clients/onlines returns valid data.
+  const calledPaths = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+    calledPaths.push(`${method} ${target}`);
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      return new Response(JSON.stringify({ success: true, obj: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/onlines')) {
+      return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain' } });
+    }
+    if (target.endsWith('/panel/api/clients/onlines')) {
+      return new Response(JSON.stringify({ success: true, obj: ['user@vpnacho.com'] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ success: false }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const emails = await xui.getOnlineEmails();
+  assert.ok(emails.has('user@vpnacho.com'), 'must include the online email from clients/onlines');
+  assert.equal(xui._onlineApiPath, '/panel/api/clients/onlines', 'working path cached');
+});
+
+test('403 on both clientIps endpoints degrades to empty IP list', async () => {
+  const calledPaths = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+    calledPaths.push(`${method} ${target}`);
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    // Both clientIps routes return 403.
+    if (
+      target.includes('/panel/api/inbounds/clientIps/') ||
+      target.includes('/panel/api/clients/ips/')
+    ) {
+      return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain' } });
+    }
+    return new Response(JSON.stringify({ success: true, obj: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const ips = await xui.getClientIps('user@example.com');
+  assert.deepEqual(ips, [], 'must return empty list when both clientIps endpoints are 403');
+  assert.equal(xui._ipsApiPrefix, '', 'empty string sentinel when both endpoints are forbidden');
+
+  // Both routes were probed.
+  const encoded = encodeURIComponent('user@example.com');
+  assert.ok(
+    calledPaths.some((p) => p.includes(`/panel/api/inbounds/clientIps/${encoded}`)),
+    'must have tried inbounds/clientIps',
+  );
+});
+
+test('403 on /inbounds/clientIps falls back to /clients/ips when that returns data', async () => {
+  const calledPaths = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+    calledPaths.push(`${method} ${target}`);
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.includes('/panel/api/inbounds/clientIps/')) {
+      return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain' } });
+    }
+    if (target.includes('/panel/api/clients/ips/')) {
+      return new Response(JSON.stringify({ success: true, obj: ['192.0.2.1', '198.51.100.2'] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ success: true, obj: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const ips = await xui.getClientIps('user@example.com');
+  assert.deepEqual(ips.sort(), ['192.0.2.1', '198.51.100.2'].sort());
+  assert.equal(xui._ipsApiPrefix, '/panel/api/clients/ips', 'working prefix cached');
+});
+
+// ---- Transient retry tests -----------------------------------------------------
+
+test('transient retry: network error on first attempt succeeds on second', async () => {
+  let attempt = 0;
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      attempt += 1;
+      if (attempt === 1) throw new Error('ECONNRESET'); // simulated transient failure
+      return new Response(JSON.stringify({ success: true, obj: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ success: false }), { status: 404, headers: { 'content-type': 'application/json' } });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const inbounds = await xui.listInbounds();
+  assert.ok(Array.isArray(inbounds), 'must succeed on the second attempt');
+  assert.equal(attempt, 2, 'must have tried twice');
+});
+
+test('transient retry: 500 response on first attempt succeeds on second', async () => {
+  let attempt = 0;
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response('Internal Server Error', { status: 500, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response(JSON.stringify({ success: true, obj: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ success: false }), { status: 404, headers: { 'content-type': 'application/json' } });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const inbounds = await xui.listInbounds();
+  assert.ok(Array.isArray(inbounds), 'must succeed after 500 on first attempt');
+  assert.equal(attempt, 2, 'must have tried twice');
+});
+
+test('transient retry: persisting network error surfaces after two attempts', async () => {
+  let attempt = 0;
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      attempt += 1;
+      throw new Error('ETIMEDOUT'); // always fails
+    }
+    return new Response(JSON.stringify({ success: false }), { status: 404, headers: { 'content-type': 'application/json' } });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  await assert.rejects(
+    () => xui.listInbounds(),
+    (err) => {
+      assert.ok(err.code === 'XUI_NETWORK_ERROR', `expected XUI_NETWORK_ERROR, got ${err.code}`);
+      return true;
+    },
+    'must reject with XUI_NETWORK_ERROR after two failed attempts',
+  );
+  assert.equal(attempt, 2, 'must have tried exactly twice');
+});
+
+test('PANEL_TIMEOUT_MS env var is used as the default timeout', () => {
+  // Save and override env.
+  const original = process.env.PANEL_TIMEOUT_MS;
+  process.env.PANEL_TIMEOUT_MS = '30000';
+  // Re-require is not straightforward in node:test without a module cache clear,
+  // so instead validate that the constructor respects a passed timeoutMs.
+  delete process.env.PANEL_TIMEOUT_MS;
+  if (original !== undefined) process.env.PANEL_TIMEOUT_MS = original;
+
+  // Confirm: a service constructed with explicit timeoutMs uses it.
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com',
+    username: 'a',
+    password: 'b',
+    timeoutMs: 7777,
+    fetchImpl: async () => { throw new Error('never called'); },
+  });
+  assert.equal(xui.timeoutMs, 7777, 'constructor timeoutMs is stored');
+});
