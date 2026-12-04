@@ -1300,6 +1300,136 @@ test('v3.12.0: obj.summary.online supports objects with .email field (mixed arra
 
 // ---- getClientIps fallback + object-array + getClientByToken integration ------
 
+// ---- New test: 403 on /clients/ips triggers CSRF refresh and retries (Task 2) --
+
+test('getClientIps: 403 on /clients/ips retries after CSRF refresh and caches /clients/ips (never caches "")', async () => {
+  // Scenario (3x-ui v3.12.0):
+  //   • /inbounds/clientIps/* → 404 (always)
+  //   • /clients/ips/* → 403 on the FIRST call, then 200 after login/CSRF refresh
+  //   • Expected: _ipsApiPrefix === '/panel/api/clients/ips', NOT ""
+
+  let clientsIpsCallCount = 0;
+  // Track each call to /panel/clients so we can verify CSRF was refreshed.
+  let panelClientsCallCount = 0;
+
+  const calledPaths = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+    calledPaths.push(`${method} ${target}`);
+
+    // Login page — return a pre-login session cookie and a login-page CSRF token.
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response(
+        '<html><meta name="csrf-token" content="csrf-login-page"></html>',
+        {
+          status: 200,
+          headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+        },
+      );
+    }
+
+    // Login POST — succeed and set an authenticated session cookie.
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: {
+          'set-cookie': '3x-ui=auth-ok; Path=/',
+          'content-type': 'application/json',
+        },
+      });
+    }
+
+    // POST-login CSRF refresh page — return an updated CSRF token.
+    if (target.endsWith('/panel/clients') && method === 'GET') {
+      panelClientsCallCount += 1;
+      return new Response(
+        '<html><meta name="csrf-token" content="csrf-post-login-fresh"></html>',
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      return new Response(JSON.stringify({ success: true, obj: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    // /inbounds/clientIps/* always returns 404.
+    if (target.includes('/panel/api/inbounds/clientIps/')) {
+      return new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } });
+    }
+
+    // /clients/ips/* returns 403 on the first call, 200 thereafter.
+    if (target.includes('/panel/api/clients/ips/')) {
+      clientsIpsCallCount += 1;
+      if (clientsIpsCallCount === 1) {
+        // First call: 403 — simulates the CSRF-stale condition on v3.12.0.
+        return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain' } });
+      }
+      // Subsequent calls succeed with an object-array IP payload.
+      return new Response(
+        JSON.stringify({
+          success: true,
+          obj: [{ ip: '2.182.70.80', time: '2026-11-21 17:01:06', node: '' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    return new Response(JSON.stringify({ success: true, obj: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  const ips = await xui.getClientIps('2.182.70.80@test');
+
+  // Must NOT cache "" — the endpoint succeeded after CSRF refresh.
+  assert.notEqual(xui._ipsApiPrefix, '', '_ipsApiPrefix must NOT be "" when the retry succeeded');
+
+  // Must cache the working prefix.
+  assert.equal(xui._ipsApiPrefix, '/panel/api/clients/ips', '_ipsApiPrefix must be /panel/api/clients/ips');
+
+  // IPs must be populated with the IP from the successful retry.
+  assert.ok(ips.length > 0, `expected at least 1 IP, got ${ips.length}`);
+  assert.ok(ips.includes('2.182.70.80'), `expected 2.182.70.80 in results: ${JSON.stringify(ips)}`);
+  assert.ok(ips.every((e) => typeof e === 'string'), 'each IP entry must be a plain string');
+
+  // The CSRF refresh page (/panel/clients) must have been fetched at least
+  // twice: once after the initial login, and once more for the retry.
+  assert.ok(panelClientsCallCount >= 2,
+    `expected /panel/clients to be fetched at least twice (once after login, once for CSRF refresh), got ${panelClientsCallCount}`);
+
+  // The /clients/ips/ endpoint must have been called at least twice (first 403, then success).
+  assert.ok(clientsIpsCallCount >= 2,
+    `expected /clients/ips/ to be called at least twice, got ${clientsIpsCallCount}`);
+
+  // A second getClientIps call must reuse the cached prefix (no re-probe of /inbounds/clientIps).
+  xui.ipCache.delete('2.182.70.80@test');
+  const lengthBefore = calledPaths.length;
+  await xui.getClientIps('2.182.70.80@test');
+  const newCalls = calledPaths.slice(lengthBefore);
+
+  assert.ok(
+    !newCalls.some((p) => p.includes('/panel/api/inbounds/clientIps/')),
+    'must not re-probe /inbounds/clientIps after prefix is cached',
+  );
+  assert.ok(
+    newCalls.some((p) => p.includes('/panel/api/clients/ips/')),
+    'must reuse /clients/ips on the second call',
+  );
+});
+
 test('getClientIps: 404 on /inbounds/clientIps falls back to /clients/ips with object-array payload; getClientByToken integration returns online+connections+countries', async () => {
   const { summarizeCountries } = require('../geo');
 

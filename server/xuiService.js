@@ -1563,11 +1563,27 @@ class XuiService {
             `/panel/api/inbounds/clientIps/${encoded}`,
           );
           if (payload === null) {
+            // Try the clients/ips route. A 403 triggers one re-login inside
+            // #request; if the endpoint is still 403 after that, #requestPost404Null
+            // returns null (XUI_SESSION_EXPIRED). On v3.12.0 the first 403 may be
+            // a stale CSRF issue: force a fresh authenticated-CSRF refresh and
+            // retry once before accepting that the endpoint is unavailable.
             payload = await this.#requestPost404Null(
               `/panel/api/clients/ips/${encoded}`,
             );
             if (payload === null) {
-              // Both endpoints unsupported/forbidden — degrade to empty.
+              // Force a fresh post-login CSRF token and retry exactly once.
+              try {
+                await this.#refreshAuthenticatedCsrf();
+                payload = await this.#requestPost404Null(
+                  `/panel/api/clients/ips/${encoded}`,
+                );
+              } catch {
+                payload = null;
+              }
+            }
+            if (payload === null) {
+              // Both endpoints unsupported/forbidden even after CSRF refresh.
               this._ipsApiPrefix = '';
             } else {
               this._ipsApiPrefix = '/panel/api/clients/ips';
