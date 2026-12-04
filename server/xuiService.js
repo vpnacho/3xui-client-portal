@@ -1575,51 +1575,7 @@ class XuiService {
    * `isClientOnline` call within the same TTL window is served from cache.
    */
   async getOnlineCount() {
-    // Re-use a cached result that is still fresh.
-    if (this.onlineCache && this.onlineCache.expiresAt > Date.now()) {
-      return this.onlineCache.emails.size;
-    }
-    // Share an in-flight request (started by a concurrent getOnlineEmails call).
-    if (this.onlinePromise) {
-      try {
-        const emails = await this.onlinePromise;
-        return emails.size;
-      } catch (err) {
-        throw new XuiError(
-          `Online-clients endpoint unavailable: ${err.message}`,
-          { status: 502, code: 'XUI_ONLINES_UNAVAILABLE', cause: err },
-        );
-      }
-    }
-
-    // Single, authoritative endpoint for 3x-ui v3.12.0.
-    // POST /panel/api/clients/onlines — no request body required.
-    // Response: { success: true, obj: ["email1", "email2", ...] }
-    //
-    // #request handles login, CSRF, session expiry and one auth-retry
-    // automatically — no separate auth handling is needed here.  Any
-    // persistent auth failure propagates as the original XuiError so the
-    // caller receives the real reason (XUI_AUTH_FAILED, XUI_SESSION_EXPIRED,
-    // XUI_NETWORK_ERROR, …) instead of a generic ONLINES_UNAVAILABLE.
-    const payload = await this.#request('/panel/api/clients/onlines', { method: 'POST' });
-
-    const obj = payload?.obj;
-    if (!Array.isArray(obj)) {
-      throw new XuiError(
-        `Unexpected response schema from /panel/api/clients/onlines: obj is ${typeof obj}`,
-        { status: 502, code: 'XUI_ONLINES_UNAVAILABLE' },
-      );
-    }
-
-    // Populate the shared email cache so isClientOnline() can answer without a
-    // second request during the same ONLINE_TTL_MS window.
-    const emails = new Set(
-      obj
-        .map((entry) => (typeof entry === 'string' ? entry : entry?.email))
-        .filter((e) => typeof e === 'string' && e !== ''),
-    );
-    this.onlineCache = { emails, expiresAt: Date.now() + ONLINE_TTL_MS };
-
+    const emails = await this.getOnlineEmails();
     return emails.size;
   }
 
