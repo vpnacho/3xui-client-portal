@@ -1642,7 +1642,13 @@ class XuiService {
           : [inboundsPrefix, clientsPrefix];
 
         for (const prefix of prefixes) {
-          let payload = await this.#requestPost404Null(`${prefix}/${encoded}`);
+          let payload;
+          try {
+            payload = await this.#requestPost404Null(`${prefix}/${encoded}`);
+          } catch {
+            // A failing probe must not prevent trying the alternate endpoint.
+            continue;
+          }
 
           if (prefix === clientsPrefix && payload === null) {
             // Refresh authenticated CSRF state and retry the clients route once.
