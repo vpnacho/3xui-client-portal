@@ -1208,3 +1208,140 @@ test('v3.12.0: obj.summary.online supports objects with .email field (mixed arra
   assert.ok(emails.has('mixed@example.com'), 'object entry with .email must be extracted');
   assert.ok(emails.has('plain@example.com'), 'plain string entry must be included');
 });
+
+// ---- getClientIps fallback + object-array + getClientByToken integration ------
+
+test('getClientIps: 404 on /inbounds/clientIps falls back to /clients/ips with object-array payload; getClientByToken integration returns online+connections+countries', async () => {
+  const { summarizeCountries } = require('../geo');
+
+  const objectArrayIps = [
+    { ip: '2.145.14.184', time: '2026-11-21 17:01:32', node: '' },
+    { ip: '109.109.45.139', time: '2026-11-21 17:01:06', node: '' },
+  ];
+
+  const calledPaths = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = String(url);
+    const method = options.method || 'GET';
+    calledPaths.push(`${method} ${target}`);
+
+    if (target.endsWith('/') && method === 'GET') {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'session=pre; Path=/', 'content-type': 'text/html' },
+      });
+    }
+    if (target.endsWith('/login')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'set-cookie': '3x-ui=ok; Path=/', 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/panel/api/inbounds/list')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          obj: [
+            {
+              id: 1,
+              remark: 'VPN',
+              enable: true,
+              protocol: 'vless',
+              listen: '0.0.0.0',
+              port: 10443,
+              settings: JSON.stringify({
+                clients: [{ id: 'uuid-vn', email: '@VPNacho', subId: 'tokenVPNacho', enable: true }],
+              }),
+              streamSettings: JSON.stringify({ network: 'tcp', security: 'none' }),
+              clientStats: [
+                { email: '@VPNacho', up: 100, down: 200, total: 1073741824, enable: true, expiryTime: 0 },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (target.endsWith('/panel/api/inbounds/onlines')) {
+      return new Response(JSON.stringify({ success: true, obj: ['@VPNacho'] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    // /inbounds/clientIps/* returns 404 — panel does not expose this route.
+    if (target.includes('/panel/api/inbounds/clientIps/')) {
+      return new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } });
+    }
+    // /clients/ips/* returns the object-array payload.
+    if (target.includes('/panel/api/clients/ips/')) {
+      return new Response(
+        JSON.stringify({ success: true, obj: objectArrayIps }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ success: false }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/',
+    username: 'admin',
+    password: 'pw',
+    cacheTtlSeconds: 0,
+    fetchImpl,
+  });
+
+  // 1. getClientByToken must find the client.
+  const client = await xui.getClientByToken('tokenVPNacho');
+  assert.ok(client, 'client must be found by tokenVPNacho');
+  assert.equal(client.email, '@VPNacho');
+
+  // 2. isClientOnline('@VPNacho') must return true.
+  const online = await xui.isClientOnline('@VPNacho');
+  assert.equal(online, true, 'client must be reported online');
+
+  // 3. getClientIps must try /inbounds/clientIps first (404), then fall back to /clients/ips.
+  const encodedEmail = encodeURIComponent('@VPNacho');
+  const ips = await xui.getClientIps('@VPNacho');
+
+  assert.ok(
+    calledPaths.some((p) => p.includes(`/panel/api/inbounds/clientIps/${encodedEmail}`)),
+    'must have probed /inbounds/clientIps first',
+  );
+  assert.ok(
+    calledPaths.some((p) => p.includes(`/panel/api/clients/ips/${encodedEmail}`)),
+    'must have fallen back to /clients/ips',
+  );
+  assert.equal(xui._ipsApiPrefix, '/panel/api/clients/ips', 'working prefix must be cached');
+
+  // 4. The two distinct IPs must be returned as plain strings.
+  assert.equal(ips.length, 2, `expected 2 IPs, got ${ips.length}: ${JSON.stringify(ips)}`);
+  assert.ok(ips.every((e) => typeof e === 'string'), 'each IP entry must be a plain string');
+
+  // 5. summarizeCountries must report connections: 2 and a populated countries array.
+  const geo = summarizeCountries(ips);
+  assert.equal(geo.connections, 2, `expected connections=2, got ${geo.connections}`);
+  assert.ok(Array.isArray(geo.countries) && geo.countries.length > 0, 'countries must be non-empty');
+  assert.ok(
+    geo.countries.every((c) => typeof c.code === 'string' && c.count > 0),
+    'each country entry must have a code and a positive count',
+  );
+
+  // 6. Subsequent calls must reuse the cached prefix — /inbounds/clientIps must NOT be hit again.
+  xui.ipCache.delete('@VPNacho'); // expire the IP cache
+  const lengthBeforeSecondCall = calledPaths.length;
+
+  await xui.getClientIps('@VPNacho');
+  const newCalls = calledPaths.slice(lengthBeforeSecondCall);
+
+  assert.ok(
+    !newCalls.some((p) => p.includes('/panel/api/inbounds/clientIps/')),
+    'must not re-probe /inbounds/clientIps after the working prefix is cached',
+  );
+  assert.ok(
+    newCalls.some((p) => p.includes('/panel/api/clients/ips/')),
+    'must reuse the cached /clients/ips prefix on the second call',
+  );
+});
