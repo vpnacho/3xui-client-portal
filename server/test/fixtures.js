@@ -131,12 +131,13 @@ function json(body, status = 200, headers = {}) {
   });
 }
 
-/**
- * Stub of the 3x-ui HTTP surface. Records every call so tests can assert that
- * the login flow really fetches the page (cookie + CSRF) before POSTing.
- */
 function createPanelStub({
   csrfToken = 'csrf-abc-123',
+  /**
+   * Post-login CSRF token returned by GET /panel/clients (the authenticated page).
+   * Set to '' to simulate a panel that does not embed a fresh token after login.
+   */
+  authCsrfToken = 'csrf-post-login-456',
   /**
    * `XUI_SUB_URL` surface: absent means the portal must build URIs locally
    * (the existing tests), a string/base64 value serves it as a raw
@@ -145,7 +146,7 @@ function createPanelStub({
    */
   subscriptionBody = RAW_SUBSCRIPTION_TEXT,
 } = {}) {
-  const state = { calls: [], csrfHeader: '', formBody: '', loginBodies: [] };
+  const state = { calls: [], csrfHeader: '', formBody: '', loginBodies: [], postHeaders: {} };
 
   const fetchImpl = async (url, options = {}) => {
     const target = String(url);
@@ -180,11 +181,25 @@ function createPanelStub({
       if (csrfToken && !body.includes(csrfToken)) return json({ success: false }, 403);
       return json({ success: true }, 200, { 'set-cookie': '3x-ui=session-ok; Path=/' });
     }
+    // Post-login authenticated page: returns a fresh CSRF token so the service
+    // can send it on subsequent POSTs (3x-ui v3.12.0 rotates the token).
+    if (target.endsWith('/panel/clients') && method === 'GET') {
+      const meta = authCsrfToken
+        ? `<meta name="csrf-token" content="${authCsrfToken}">`
+        : '';
+      return new Response(`<html><head>${meta}</head></html>`, {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
     if (target.endsWith('/panel/api/inbounds/list')) return json({ success: true, obj: inbounds() });
     if (target.endsWith('/panel/api/inbounds/onlines')) {
+      // Record the POST headers so CSRF/Origin/Referer assertions can inspect them.
+      state.postHeaders = { ...(options.headers || {}) };
       return json({ success: true, obj: ['alice@example.com'] });
     }
     if (target.includes('/panel/api/inbounds/clientIps/')) {
+      state.postHeaders = { ...(options.headers || {}) };
       return json({
         success: true,
         obj: ['8.8.8.8', '1.1.1.1', '8.8.8.8', '185.4.4.4:443', '[2001:4860:4860::8888]:443'],

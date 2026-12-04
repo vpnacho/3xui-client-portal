@@ -779,6 +779,40 @@ class XuiService {
     }
   }
 
+  /**
+   * After a successful login, fetch `/panel/clients` with the authenticated
+   * session to capture the post-login CSRF token. 3x-ui v3.12.0 rotates the
+   * token after login, so the login-page token is rejected on subsequent POSTs.
+   * Falls back silently to the login-page token if the page is unreachable or
+   * returns no token.
+   */
+  async #refreshAuthenticatedCsrf() {
+    try {
+      const response = await this.fetchImpl(`${this.panelUrl}/panel/clients`, {
+        method: 'GET',
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          Cookie: this.#cookieHeader(),
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      this.#storeCookies(response);
+      if (!response.ok) return;
+
+      const html = await response.text();
+      const token = extractCsrfToken(html);
+      if (token) this.csrfToken = token;
+      // Also check cookie-based CSRF (some builds embed it there after login).
+      else {
+        const cookieToken = this.cookies.get('csrf') || this.cookies.get('_csrf') || '';
+        if (cookieToken) this.csrfToken = cookieToken;
+      }
+    } catch {
+      // Best-effort; the login-page token stays in place.
+    }
+  }
+
   async login() {
     this.#assertConfigured();
     if (this.loginPromise) return this.loginPromise;
@@ -881,6 +915,10 @@ class XuiService {
         if (error instanceof XuiError) throw error;
         // A non-JSON but successful login response is still usable.
       }
+
+      // Capture the post-login CSRF token; 3x-ui v3.12.0 rotates it after login
+      // so the login-page token is rejected on subsequent authenticated POSTs.
+      await this.#refreshAuthenticatedCsrf();
     })();
 
     try {
@@ -894,15 +932,27 @@ class XuiService {
     this.#assertConfigured();
     if (this.cookies.size === 0) await this.login();
 
+    const panelOrigin = this.panelUrl ? (() => {
+      try { return new URL(this.panelUrl).origin; } catch { return ''; }
+    })() : '';
+
     const headers = {
       Accept: 'application/json',
       Cookie: this.#cookieHeader(),
     };
     if (method !== 'GET') {
-      headers['Content-Type'] = 'application/json';
+      // Browser-compatible CSRF headers expected by 3x-ui v3.12.0 middleware.
+      headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
       headers['X-Requested-With'] = 'XMLHttpRequest';
+      if (panelOrigin) {
+        headers['Origin'] = panelOrigin;
+        headers['Referer'] = `${panelOrigin}/panel/clients`;
+      }
     }
-    if (this.csrfToken) headers['X-CSRF-Token'] = this.csrfToken;
+    if (this.csrfToken) {
+      headers['X-CSRF-Token'] = this.csrfToken;
+      if (method !== 'GET') headers['x-csrf-token'] = this.csrfToken;
+    }
 
     // Attempt up to 2 times; retry once after 250 ms on transient failures
     // (network error, timeout, 5xx response, or malformed JSON).
@@ -933,6 +983,7 @@ class XuiService {
       // Auth errors trigger re-login (not a simple retry).
       if (response.status === 401 || response.status === 403) {
         this.cookies.clear();
+        this.csrfToken = '';
         if (!retryOnAuth) {
           throw new XuiError('Panel session expired', {
             status: 502,

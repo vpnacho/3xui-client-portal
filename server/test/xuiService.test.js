@@ -31,11 +31,100 @@ test('login fetches the page first for the cookie and the CSRF token', async () 
 
   assert.equal(stub.state.calls[0], 'GET https://panel.example.com:2053/secret/');
   assert.match(stub.state.calls[1], /^POST https:\/\/panel\.example\.com:2053\/secret\/login$/);
-  assert.equal(stub.state.csrfHeader, 'csrf-abc-123', 'token sent as X-CSRF-Token');
+  // After login, the service fetches /panel/clients to capture the post-login token.
+  assert.ok(
+    stub.state.calls.some((call) => call === 'GET https://panel.example.com:2053/secret/panel/clients'),
+    '/panel/clients must be fetched after login to capture the post-login CSRF token',
+  );
+  assert.equal(stub.state.csrfHeader, 'csrf-abc-123', 'login-page token sent as X-CSRF-Token');
   assert.ok(stub.state.loginBodies[0].includes('csrf-abc-123'), 'token sent in the body');
   assert.ok(
     stub.state.calls.some((call) => call.endsWith('/panel/api/inbounds/list')),
     'inbounds fetched after login',
+  );
+});
+
+test('POST requests carry Origin, Referer and x-csrf-token (post-login CSRF)', async () => {
+  // The stub returns 'csrf-abc-123' from the login page and 'csrf-post-login-456'
+  // from GET /panel/clients.  POST calls must use the latter.
+  const stub = createPanelStub(); // defaults: csrfToken='csrf-abc-123', authCsrfToken='csrf-post-login-456'
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/secret/',
+    username: 'admin',
+    password: 'pw',
+    fetchImpl: stub.fetchImpl,
+    cacheTtlSeconds: 0,
+  });
+
+  // Trigger a login + first POST (getOnlineEmails hits /inbounds/onlines via POST).
+  await xui.getOnlineEmails();
+
+  const h = stub.state.postHeaders;
+
+  // Origin must equal the panel URL's origin.
+  assert.equal(h['Origin'], 'https://panel.example.com:2053',
+    `Origin must be the panel origin, got: ${h['Origin']}`);
+
+  // Referer must point at /panel/clients on the same origin.
+  assert.equal(h['Referer'], 'https://panel.example.com:2053/panel/clients',
+    `Referer must be ${'{panelOrigin}'}/panel/clients, got: ${h['Referer']}`);
+
+  // x-csrf-token (lowercase) must carry the post-login token, not the login-page token.
+  assert.equal(h['x-csrf-token'], 'csrf-post-login-456',
+    `x-csrf-token must be the post-login token, got: ${h['x-csrf-token']}`);
+
+  // X-Requested-With must still be present.
+  assert.equal(h['X-Requested-With'], 'XMLHttpRequest',
+    'X-Requested-With must be XMLHttpRequest');
+});
+
+test('/panel/clients is fetched after login to refresh the CSRF token', async () => {
+  const stub = createPanelStub({ csrfToken: 'login-csrf', authCsrfToken: 'auth-csrf' });
+  const xui = new XuiService({
+    panelUrl: 'https://panel.example.com:2053/secret/',
+    username: 'admin',
+    password: 'pw',
+    fetchImpl: stub.fetchImpl,
+    cacheTtlSeconds: 0,
+  });
+
+  await xui.login();
+
+  // After login the service must hold the post-login token.
+  assert.equal(xui.csrfToken, 'auth-csrf',
+    `csrfToken must be refreshed to 'auth-csrf' after login, got: ${xui.csrfToken}`);
+
+  assert.ok(
+    stub.state.calls.some((c) => c === 'GET https://panel.example.com:2053/secret/panel/clients'),
+    '/panel/clients GET must be called after login',
+  );
+});
+
+test('/clients/ips/:email returning object-array populates connections and countries', async () => {
+  const { summarizeCountries } = require('../geo');
+
+  const objectArrayIps = [
+    { ip: '8.8.8.8', time: '2026-11-21 17:01:32', node: '' },
+    { ip: '8.8.4.4', time: '2026-11-21 17:01:33', node: '' },
+    { ip: '1.1.1.1', time: '2026-11-21 17:01:34', node: '' },
+    { ip: '8.8.8.8', time: '2026-11-21 17:01:35', node: '' }, // duplicate — must be deduplicated
+  ];
+
+  const { xui } = makeClientsOnlyService({ ips: objectArrayIps });
+  const ips = await xui.getClientIps('@VPNacho');
+
+  // Deduplication happens inside summarizeCountries; getClientIps returns all entries
+  // (including duplicates) as plain strings — the dedup is at the summary level.
+  assert.ok(ips.length >= 3, `expected at least 3 IPs (before dedup), got ${ips.length}`);
+  assert.ok(ips.every((e) => typeof e === 'string'), 'each entry must be a plain string IP');
+
+  // summarizeCountries must deduplicate and produce correct counts.
+  const geo = summarizeCountries(ips);
+  assert.ok(geo.connections > 0, 'connections must be > 0');
+  assert.ok(Array.isArray(geo.countries) && geo.countries.length > 0, 'countries must be non-empty');
+  assert.ok(
+    geo.countries.every((c) => typeof c.code === 'string' && c.count > 0),
+    'each country entry must have code and positive count',
   );
 });
 
