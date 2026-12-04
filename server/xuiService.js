@@ -1595,7 +1595,7 @@ class XuiService {
       let ips = [];
       try {
         const encoded = encodeURIComponent(value);
-        const { isIP } = require('node:net');
+        const { normalizeIp } = require('./geo');
         const inboundsPrefix = '/panel/api/inbounds/clientIps';
         const clientsPrefix = '/panel/api/clients/ips';
 
@@ -1629,8 +1629,8 @@ class XuiService {
           entries = extractEntries(obj);
           return entries
             .filter((entry) => typeof entry === 'string')
-            .map((entry) => entry.trim())
-            .filter((entry) => entry !== '' && isIP(entry) !== 0);
+            .map((entry) => normalizeIp(entry))
+            .filter(Boolean);
         };
 
         const preferredPrefix = this._ipsApiPrefix;
