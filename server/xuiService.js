@@ -1595,80 +1595,72 @@ class XuiService {
       let ips = [];
       try {
         const encoded = encodeURIComponent(value);
+        const { isIP } = require('node:net');
+        const inboundsPrefix = '/panel/api/inbounds/clientIps';
+        const clientsPrefix = '/panel/api/clients/ips';
 
-        let payload;
-        if (this._ipsApiPrefix === null) {
-          // Not yet cached: probe the inbounds route first.
-          payload = await this.#requestPost404Null(
-            `/panel/api/inbounds/clientIps/${encoded}`,
-          );
-          if (payload === null) {
-            // Try the clients/ips route. A 403 triggers one re-login inside
-            // #request; if the endpoint is still 403 after that, #requestPost404Null
-            // returns null (XUI_SESSION_EXPIRED). On v3.12.0 the first 403 may be
-            // a stale CSRF issue: force a fresh authenticated-CSRF refresh and
-            // retry once before accepting that the endpoint is unavailable.
-            payload = await this.#requestPost404Null(
-              `/panel/api/clients/ips/${encoded}`,
-            );
-            if (payload === null) {
-              // Force a fresh post-login CSRF token and retry exactly once.
-              try {
-                await this.#refreshAuthenticatedCsrf();
-                payload = await this.#requestPost404Null(
-                  `/panel/api/clients/ips/${encoded}`,
-                );
-              } catch {
-                payload = null;
-              }
-            }
-            if (payload === null) {
-              // Both endpoints unsupported/forbidden even after CSRF refresh.
-              this._ipsApiPrefix = '';
-            } else {
-              this._ipsApiPrefix = '/panel/api/clients/ips';
-            }
-          } else {
-            this._ipsApiPrefix = '/panel/api/inbounds/clientIps';
-          }
-        } else if (this._ipsApiPrefix === '') {
-          // Both endpoints were previously found unsupported.
-          payload = null;
-        } else {
-          payload = await this.#request(
-            `${this._ipsApiPrefix}/${encoded}`,
-            { method: 'POST' },
-          );
-        }
+        const extractValidIps = (payload) => {
+          const obj = payload != null ? (payload.obj ?? payload) : null;
+          let entries = [];
 
-        const obj = payload != null ? (payload.obj ?? payload) : null;
-        if (Array.isArray(obj)) {
-          // Object-array format: [{ ip, time, node }] or plain string array.
-          ips = obj.map((entry) => {
-            if (typeof entry === 'string') return entry;
-            if (entry && typeof entry === 'object') {
-              return entry.ip ?? entry.IP ?? entry.addr ?? entry.address ?? '';
-            }
-            return '';
-          }).filter(Boolean);
-        } else if (obj && typeof obj === 'object') {
-          ips = Object.keys(obj);
-        } else if (typeof obj === 'string' && obj.trim() !== '') {
-          try {
-            const parsed = JSON.parse(obj);
-            if (Array.isArray(parsed)) {
-              ips = parsed.map((entry) => {
+          const extractEntries = (value) => {
+            if (Array.isArray(value)) {
+              return value.map((entry) => {
                 if (typeof entry === 'string') return entry;
                 if (entry && typeof entry === 'object') {
                   return entry.ip ?? entry.IP ?? entry.addr ?? entry.address ?? '';
                 }
                 return '';
-              }).filter(Boolean);
-            } else {
-              ips = Object.keys(parsed || {});
+              });
             }
-          } catch {
-            ips = [];
+            if (value && typeof value === 'object') return Object.keys(value);
+            if (typeof value === 'string' && value.trim() !== '') {
+              try {
+                const parsed = JSON.parse(value);
+                if (Array.isArray(parsed)) return extractEntries(parsed);
+                if (parsed && typeof parsed === 'object') return Object.keys(parsed);
+              } catch {
+                return [];
+              }
+            }
+            return [];
+          };
+
+          entries = extractEntries(obj);
+          return entries
+            .filter((entry) => typeof entry === 'string')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry !== '' && isIP(entry) !== 0);
+        };
+
+        const preferredPrefix = this._ipsApiPrefix;
+        const prefixes = preferredPrefix && preferredPrefix !== ''
+          ? [
+              preferredPrefix,
+              preferredPrefix === inboundsPrefix ? clientsPrefix : inboundsPrefix,
+            ]
+          : [inboundsPrefix, clientsPrefix];
+
+        for (const prefix of prefixes) {
+          let payload = await this.#requestPost404Null(`${prefix}/${encoded}`);
+
+          if (prefix === clientsPrefix && payload === null) {
+            // Refresh authenticated CSRF state and retry the clients route once.
+            try {
+              await this.#refreshAuthenticatedCsrf();
+              payload = await this.#requestPost404Null(`${prefix}/${encoded}`);
+            } catch {
+              payload = null;
+            }
+          }
+
+          if (payload === null) continue;
+
+          const extracted = extractValidIps(payload);
+          if (extracted.length > 0) {
+            ips = extracted;
+            this._ipsApiPrefix = prefix;
+            break;
           }
         }
       } catch {
@@ -1676,11 +1668,12 @@ class XuiService {
         ips = [];
       }
 
+      const cacheTtlMs = ips.length > 0 ? IP_CACHE_TTL_MS : 5_000;
       if (this.ipCache.size >= MAX_IP_CACHE_ENTRIES) {
         const oldest = this.ipCache.keys().next().value;
         if (oldest !== undefined) this.ipCache.delete(oldest);
       }
-      this.ipCache.set(value, { ips, expiresAt: Date.now() + IP_CACHE_TTL_MS });
+      this.ipCache.set(value, { ips, expiresAt: Date.now() + cacheTtlMs });
       return ips;
     })();
 
