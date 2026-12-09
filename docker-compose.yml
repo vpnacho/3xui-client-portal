@@ -6,16 +6,12 @@ services:
     image: 3xui-client-portal:latest
     container_name: xui-portal
     restart: unless-stopped
-    # Lets the container reach the panel's Subscription port on the host.
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     security_opt:
       - no-new-privileges:true
     # Container-internal variables (override anything set in .env for these keys).
     environment:
-      NODE_ENV: production
       PORT: "3000"
-    # Application settings (PANEL_*, PUBLIC_BASE_URL, APP_TITLE, ...).
+    # Application settings (PANEL_*, SUB_PATH, APP_TITLE, ...).
     env_file:
       - .env
     ports:

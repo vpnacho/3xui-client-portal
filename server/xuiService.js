@@ -675,7 +675,6 @@ class XuiService {
     panelUrl = process.env.PANEL_URL,
     username = process.env.PANEL_USERNAME,
     password = process.env.PANEL_PASSWORD,
-    subscriptionUrl = process.env.XUI_SUB_URL,
     cacheTtlSeconds = process.env.CACHE_TTL_SECONDS,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = globalThis.fetch,
@@ -684,7 +683,10 @@ class XuiService {
     this.username = String(username || '');
     this.password = String(password || '');
     this.panelHost = this.panelUrl ? new URL(this.panelUrl).hostname : '';
-    this.subscriptionUrl = normalizeBaseUrl(subscriptionUrl);
+    // Kept only for backwards-compatible local fallback behavior. The Rust
+    // backend is authoritative and no backend path may contact a Subscription
+    // Service URL (including values left over in old deployments).
+    this.subscriptionUrl = '';
     // A self-signed certificate on the panel's internal Subscription port is
     // expected, so HTTPS on an internal host relaxes chain verification. Public
     // hosts keep full verification.

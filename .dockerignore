@@ -43,3 +43,5 @@ Thumbs.db
 # Docs and compose files are not needed to build the image
 README.md
 docker-compose.yml
+
+server-rs/target/

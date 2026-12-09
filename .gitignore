@@ -7,3 +7,4 @@ server/.npm-cache/
 *.log
 *.tar.gz
 .DS_Store
+server-rs/target/
