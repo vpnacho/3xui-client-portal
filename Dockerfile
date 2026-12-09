@@ -9,10 +9,10 @@ RUN npm run build
 FROM rust:1-bookworm AS rust-build
 WORKDIR /app/server-rs
 COPY server-rs/Cargo.toml server-rs/Cargo.lock ./
-RUN mkdir -p src && printf 'fn main() {}\\n' > src/main.rs && cargo build --release
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release
 RUN rm -rf src
 COPY server-rs/src ./src
-RUN cargo build --release
+RUN touch src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
