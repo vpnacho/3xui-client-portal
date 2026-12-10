@@ -1315,7 +1315,40 @@ mod tests {
         Router,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{fs, path::PathBuf};
     use tokio::net::TcpListener;
+
+    struct TestClientDist {
+        path: PathBuf,
+    }
+
+    impl TestClientDist {
+        fn new() -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "xui-portal-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).expect("create temporary SPA directory");
+            fs::write(
+                path.join("index.html"),
+                "<!doctype html><html><body>portal</body></html>",
+            )
+            .expect("write temporary SPA index");
+            Self { path }
+        }
+
+        fn as_string(&self) -> String {
+            self.path.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TestClientDist {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn only_subids_are_accepted() {
@@ -1621,7 +1654,7 @@ mod tests {
             public,
             sub_path: "sub".into(),
             public_sub_url: String::new(),
-            client_dist: "../client/dist".into(),
+            client_dist: String::new(),
             limiter: RateLimiter::from_env(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1675,7 +1708,7 @@ mod tests {
             public,
             sub_path: "cars".into(),
             public_sub_url: String::new(),
-            client_dist: "../client/dist".into(),
+            client_dist: String::new(),
             limiter: RateLimiter::from_env(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1718,6 +1751,7 @@ mod tests {
     #[tokio::test]
     async fn public_routes_keep_html_and_subscription_modes_and_reject_email_tokens() {
         let (panel, mock, panel_task) = mock_panel(false, true, false).await;
+        let client_dist = TestClientDist::new();
         let public = PublicConfig {
             app_title: "Portal".into(),
             announcement: Announcement {
@@ -1738,7 +1772,7 @@ mod tests {
             public,
             sub_path: "cars".into(),
             public_sub_url: String::new(),
-            client_dist: "../client/dist".into(),
+            client_dist: client_dist.as_string(),
             limiter: RateLimiter::from_env(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
