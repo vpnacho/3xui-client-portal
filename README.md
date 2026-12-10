@@ -222,18 +222,28 @@ Copyright (C) 2026 VPNacho. See [LICENSE](LICENSE).
 
 ۱. فایل نمونه را کپی و تنظیم کنید:
 
+</div>
+
 ```sh
 cp .env.example .env
 ```
 
+<div dir="rtl" align="right">
+
 در PowerShell:
+
+</div>
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
+<div dir="rtl" align="right">
+
 ۲. آدرس کامل پنل را در `PANEL_URL` قرار دهید. استفاده از توکن ثابت پیشنهاد
 می‌شود:
+
+</div>
 
 ```dotenv
 PANEL_URL=https://panel.example.com:2053/your-panel-prefix
@@ -242,16 +252,22 @@ SUB_PATH=sub
 TRUST_PROXY=1
 ```
 
+<div dir="rtl" align="right">
+
 با تنظیم `PANEL_API_TOKEN` نیازی به `PANEL_USERNAME` و `PANEL_PASSWORD` نیست.
 برای روش ورود نشست‌محور، توکن را خالی بگذارید و نام کاربری و گذرواژه را تنظیم
 کنید. فایل `.env` را در مخزن منتشر نکنید.
 
 ۳. سرویس را اجرا و گزارش‌ها را مشاهده کنید:
 
+</div>
+
 ```sh
 docker compose up -d --build
 docker compose logs -f xui-portal
 ```
+
+<div dir="rtl" align="right">
 
 پورت داخل کانتینر `3000` است. در Compose فعلی مقدار `PORT` پورت سمت میزبان را
 تنظیم می‌کند.
@@ -263,6 +279,8 @@ docker compose logs -f xui-portal
 `GeoLite2-Country.mmdb` را تهیه و به‌شکل فقط‌خواندنی mount کنید. این بخش را زیر
 سرویس `xui-portal` در `docker-compose.yml` اضافه کنید:
 
+</div>
+
 ```yaml
     environment:
       PORT: "3000"
@@ -271,6 +289,8 @@ docker compose logs -f xui-portal
       - ./GeoLite2-Country.mmdb:/app/GeoLite2-Country.mmdb:ro
 ```
 
+<div dir="rtl" align="right">
+
 هنگام افزودن این تنظیمات، ورودی‌های موجود سرویس را حفظ کنید.
 
 ### تنظیم پراکسی معکوس
@@ -278,12 +298,16 @@ docker compose logs -f xui-portal
 در NPMplus، Nginx یا پراکسی مورداعتماد دیگر، دامنه و پروتکل اصلی را به برنامه
 منتقل کنید تا آدرس اشتراک با دامنهٔ عمومی ساخته شود. نمونهٔ تنظیم Nginx:
 
+</div>
+
 ```nginx
 proxy_set_header Host              $host;
 proxy_set_header X-Forwarded-Host  $host;
 proxy_set_header X-Forwarded-Proto $scheme;
 proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 ```
+
+<div dir="rtl" align="right">
 
 `TRUST_PROXY=1` را فقط زمانی فعال کنید که درخواست‌ها از پراکسی تحت کنترل شما
 عبور می‌کنند. اگر هدرهای ارسالی کاربر قابل جعل باشند، برنامه را مستقیم در
@@ -308,13 +332,19 @@ proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 
 ساخت فرانت‌اند:
 
+</div>
+
 ```sh
 cd client
 npm ci
 npm run build
 ```
 
+<div dir="rtl" align="right">
+
 بررسی و آزمون بک‌اند Rust:
+
+</div>
 
 ```sh
 cd server-rs
@@ -322,6 +352,8 @@ cargo fmt --check
 cargo test --locked
 cargo build --release --locked
 ```
+
+<div dir="rtl" align="right">
 
 پس از ساخت فرانت‌اند، از پوشهٔ `server-rs/` دستور `cargo run --release` را
 اجرا کنید. سرور فایل‌های `client/dist` را ارائه می‌دهد؛ در صورت نیاز مسیر
