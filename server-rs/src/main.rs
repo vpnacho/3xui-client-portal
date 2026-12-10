@@ -281,6 +281,9 @@ impl Panel {
         let client = Client::builder()
             .cookie_store(true)
             .timeout(Duration::from_millis(timeout))
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(30))
             .danger_accept_invalid_certs(insecure)
             .build()
             .expect("reqwest client");
@@ -377,40 +380,123 @@ impl Panel {
                     req = req.body("");
                 }
             }
-            let result = req.send().await;
-            match result {
-                Ok(response)
-                    if response.status() == StatusCode::UNAUTHORIZED
-                        || response.status() == StatusCode::FORBIDDEN =>
-                {
-                    if auth_retry {
-                        return Err("panel authorization rejected after refresh".into());
-                    }
-                    auth.logged_in = false;
-                    self.login_locked(&mut auth).await?;
-                    auth_retry = true;
-                }
-                Ok(response) if response.status().is_server_error() => {
-                    if transient_retry {
-                        return Err(format!("panel HTTP {}", response.status()));
-                    }
-                    transient_retry = true;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                Ok(response) if !response.status().is_success() => {
-                    return Err(format!("panel HTTP {}", response.status()))
-                }
+            match req.send().await {
                 Ok(response) => {
-                    return response
-                        .json::<Value>()
-                        .await
-                        .map_err(|_| "invalid panel JSON".into())
+                    let status = response.status();
+                    let location = response
+                        .headers()
+                        .get(header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let content_type = response
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let location_path = Url::parse(&location)
+                        .map(|url| url.path().to_string())
+                        .unwrap_or_else(|_| location.split('?').next().unwrap_or("").to_string());
+                    let panel_path = Url::parse(&self.base)
+                        .map(|url| url.path().trim_end_matches('/').to_string())
+                        .unwrap_or_default();
+                    let redirected_to_login =
+                        matches!(status, StatusCode::FOUND | StatusCode::SEE_OTHER)
+                            && (location_path.ends_with("/login")
+                                || location_path == "/"
+                                || (!panel_path.is_empty()
+                                    && location_path.trim_end_matches('/') == panel_path));
+                    let auth_status =
+                        matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+                    if auth_status || redirected_to_login {
+                        if auth_retry {
+                            return Err("panel authorization rejected after refresh".into());
+                        }
+                        auth.csrf.clear();
+                        auth.logged_in = false;
+                        self.login_locked(&mut auth).await?;
+                        auth_retry = true;
+                        continue;
+                    }
+                    if status.is_server_error() {
+                        if transient_retry {
+                            return Err(format!("panel HTTP {}", status));
+                        }
+                        transient_retry = true;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    if !status.is_success() {
+                        return Err(format!("panel HTTP {}", status));
+                    }
+
+                    // The panel API should always return JSON. A login page can
+                    // be served as HTTP 200 after a session expires, especially
+                    // through Cloudflare/reverse proxies.
+                    let body = match response.bytes().await {
+                        Ok(body) => body,
+                        Err(_) if !transient_retry => {
+                            transient_retry = true;
+                            auth.csrf.clear();
+                            auth.logged_in = false;
+                            self.login_locked(&mut auth).await?;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                        Err(_) => return Err("panel response decode error".into()),
+                    };
+                    let json_content_type =
+                        content_type.contains("application/json") || content_type.contains("+json");
+                    let parsed = if json_content_type {
+                        serde_json::from_slice::<Value>(&body).ok()
+                    } else {
+                        None
+                    };
+                    let payload = match parsed {
+                        Some(value) => value,
+                        None => {
+                            if auth_retry {
+                                return Err(
+                                    "panel returned a non-JSON response after session refresh"
+                                        .into(),
+                                );
+                            }
+                            auth.csrf.clear();
+                            auth.logged_in = false;
+                            self.login_locked(&mut auth).await?;
+                            auth_retry = true;
+                            continue;
+                        }
+                    };
+                    if payload.get("success").and_then(Value::as_bool) == Some(false) {
+                        if auth_retry {
+                            return Err("panel rejected the refreshed session".into());
+                        }
+                        auth.csrf.clear();
+                        auth.logged_in = false;
+                        self.login_locked(&mut auth).await?;
+                        auth_retry = true;
+                        continue;
+                    }
+                    return Ok(payload);
                 }
-                Err(_) if !transient_retry => {
+                Err(error) => {
+                    if transient_retry {
+                        return Err(if is_connection_reset(&error) {
+                            "panel connection failed after retry".into()
+                        } else {
+                            "panel network error".into()
+                        });
+                    }
                     transient_retry = true;
+                    if is_connection_reset(&error) {
+                        auth.csrf.clear();
+                        auth.logged_in = false;
+                        self.login_locked(&mut auth).await?;
+                    }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                Err(_) => return Err("panel network error".into()),
             }
         }
     }
@@ -554,6 +640,28 @@ impl Panel {
     }
 }
 
+fn is_connection_reset(error: &reqwest::Error) -> bool {
+    if error.is_decode() {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
+}
+
 fn csrf_from_html(html: &str) -> Option<String> {
     let re = Regex::new(r#"(?is)<meta[^>]*(?:name|property)=["'][^"']*csrf[^"']*["'][^>]*content=["']([^"']+)["']|<meta[^>]*content=["']([^"']+)["'][^>]*(?:name|property)=["'][^"']*csrf[^"']*["']"#).ok()?;
     let caps = re.captures(html)?;
@@ -640,6 +748,26 @@ fn normalize_ip(s: &str) -> Option<String> {
     } else {
         ip.to_string()
     })
+}
+
+fn extract_trusted_client_ip(headers: &HeaderMap, trust_proxy: bool) -> Option<String> {
+    if !trust_proxy {
+        return None;
+    }
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(normalize_ip)
+    {
+        return Some(ip);
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        // TRUST_PROXY=1 trusts the immediate reverse proxy, so the closest
+        // forwarded hop is the rightmost address in the XFF chain.
+        .and_then(|chain| chain.rsplit(',').next())
+        .and_then(normalize_ip)
 }
 
 fn subscription_url(headers: &HeaderMap, state: &AppState, id: &str) -> String {
@@ -844,18 +972,7 @@ async fn public_rate_limit(
     if !protected || html {
         return next.run(req).await;
     }
-    let forwarded = if limiter.trust_proxy {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    } else {
-        None
-    };
-    let ip = forwarded
-        .map(str::to_string)
+    let ip = extract_trusted_client_ip(req.headers(), limiter.trust_proxy)
         .or_else(|| {
             req.extensions()
                 .get::<axum::extract::ConnectInfo<SocketAddr>>()
@@ -1006,6 +1123,24 @@ mod tests {
             Some("rotated")
         );
     }
+    #[test]
+    fn trusted_proxy_ip_uses_rightmost_xff_or_cloudflare_address() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 203.0.113.9"),
+        );
+        assert_eq!(
+            extract_trusted_client_ip(&headers, true).as_deref(),
+            Some("203.0.113.9")
+        );
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("192.0.2.44"));
+        assert_eq!(
+            extract_trusted_client_ip(&headers, true).as_deref(),
+            Some("192.0.2.44")
+        );
+        assert_eq!(extract_trusted_client_ip(&headers, false), None);
+    }
 
     #[derive(Clone, Default)]
     struct Mock {
@@ -1016,6 +1151,8 @@ mod tests {
         external_hits: Arc<AtomicUsize>,
         origin: String,
         paginate: bool,
+        expire_list_once: bool,
+        list_calls: Arc<AtomicUsize>,
     }
 
     async fn login_page() -> impl IntoResponse {
@@ -1060,6 +1197,10 @@ mod tests {
         AxumState(m): AxumState<Mock>,
         Query(params): Query<HashMap<String, String>>,
     ) -> impl IntoResponse {
+        let call = m.list_calls.fetch_add(1, Ordering::SeqCst);
+        if m.expire_list_once && call == 0 {
+            return (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response();
+        }
         let page = params
             .get("page")
             .and_then(|v| v.parse::<usize>().ok())
@@ -1074,7 +1215,7 @@ mod tests {
         }
         Json(
             json!({"success":true,"obj":{"clients":clients,"total":if m.paginate {101}else{1},"pageSize":100,"summary":{"online":["  @VPNacho "],"onlineCount":1}}}),
-        )
+        ).into_response()
     }
     async fn links() -> impl IntoResponse {
         Json(json!({"success":true,"obj":["vless://uuid@host:443?type=ws&security=tls#main"]}))
@@ -1120,6 +1261,7 @@ mod tests {
     async fn mock_panel(
         reject_first_ips: bool,
         paginate: bool,
+        expire_list_once: bool,
     ) -> (Arc<Panel>, Mock, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1128,6 +1270,7 @@ mod tests {
             reject_first_ips,
             origin: base.clone(),
             paginate,
+            expire_list_once,
             ..Mock::default()
         };
         let router = Router::new()
@@ -1147,7 +1290,13 @@ mod tests {
             origin: base,
             username: "u".into(),
             password: "p".into(),
-            client: Client::builder().cookie_store(true).build().unwrap(),
+            client: Client::builder()
+                .cookie_store(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(Duration::from_secs(30))
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .unwrap(),
             auth: Mutex::new(Auth::default()),
             cache: Mutex::new(None),
             cache_ttl: Duration::from_secs(30),
@@ -1157,7 +1306,7 @@ mod tests {
 
     #[tokio::test]
     async fn panel_flow_uses_rotated_csrf_and_never_returns_ips() {
-        let (panel, mock, task) = mock_panel(false, false).await;
+        let (panel, mock, task) = mock_panel(false, false, false).await;
         let c = panel.client("zb022q9umyu7lb05").await.unwrap().unwrap();
         assert!(c.online);
         assert_eq!(c.connections, 2);
@@ -1172,7 +1321,7 @@ mod tests {
 
     #[tokio::test]
     async fn forbidden_post_causes_one_fresh_login_and_retry() {
-        let (panel, mock, task) = mock_panel(true, false).await;
+        let (panel, mock, task) = mock_panel(true, false, false).await;
         let ips = panel.client_ips("@VPNacho").await.unwrap();
         assert_eq!(ips.len(), 3);
         assert_eq!(mock.logins.load(Ordering::SeqCst), 2);
@@ -1182,8 +1331,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redirected_expired_list_session_relogs_and_recovers_http_200() {
+        let (panel, mock, panel_task) = mock_panel(false, false, true).await;
+        let public = PublicConfig {
+            app_title: "Portal".into(),
+            announcement: Announcement {
+                enabled: false,
+                title: String::new(),
+                text: String::new(),
+            },
+            footer: Footer {
+                author_name: String::new(),
+                author_url: String::new(),
+            },
+            enable_home_lookup: true,
+            profile_update_interval: 12,
+            sub_path: "sub".into(),
+        };
+        let app = app_router(AppState {
+            panel,
+            public,
+            sub_path: "sub".into(),
+            public_sub_url: String::new(),
+            client_dist: "../client/dist".into(),
+            limiter: RateLimiter::from_env(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let response = Client::new()
+            .get(format!("http://{addr}/api/client/zb022q9umyu7lb05"))
+            .send()
+            .await
+            .unwrap();
+        let response_status = response.status();
+        let response_body = response.text().await.unwrap();
+        assert_eq!(
+            response_status,
+            StatusCode::OK,
+            "{response_body} list={} login={}",
+            mock.list_calls.load(Ordering::SeqCst),
+            mock.logins.load(Ordering::SeqCst)
+        );
+        let data: Value = serde_json::from_str(&response_body).unwrap();
+        assert_eq!(data.get("email").and_then(Value::as_str), Some("@VPNacho"));
+        assert_eq!(mock.list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.logins.load(Ordering::SeqCst), 2);
+        http_task.abort();
+        panel_task.abort();
+    }
+
+    #[tokio::test]
     async fn public_routes_keep_html_and_subscription_modes_and_reject_email_tokens() {
-        let (panel, mock, panel_task) = mock_panel(false, true).await;
+        let (panel, mock, panel_task) = mock_panel(false, true, false).await;
         let public = PublicConfig {
             app_title: "Portal".into(),
             announcement: Announcement {
