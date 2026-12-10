@@ -1,40 +1,62 @@
-name: CI / Build & Test
+name: Build & test
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [main]
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  frontend:
+    name: Frontend build
     runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        node-version: [20.x]
-
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node.js ${{ matrix.node-version }}
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node-version }}
-          cache: 'npm'
-          cache-dependency-path: |
-            client/package-lock.json
-            server/package-lock.json
+          node-version: 20
+          cache: npm
+          cache-dependency-path: client/package-lock.json
 
-      - name: Install dependencies & build client
-        run: |
-          cd client
-          npm ci --no-audit --no-fund
-          npm run build
+      - name: Install dependencies
+        working-directory: client
+        run: npm ci
 
-      - name: Install server dependencies & run tests
-        run: |
-          cd server
-          npm ci --no-audit --no-fund
-          npm test
+      - name: Build frontend
+        working-directory: client
+        run: npm run build
+
+  rust-backend:
+    name: Rust backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server-rs
+
+      - name: Check formatting
+        working-directory: server-rs
+        run: cargo fmt --check
+
+      - name: Test
+        working-directory: server-rs
+        run: cargo test --locked
+
+      - name: Build release
+        working-directory: server-rs
+        run: cargo build --release --locked

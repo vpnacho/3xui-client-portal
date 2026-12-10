@@ -1,46 +1,41 @@
 # Repository Guidelines
 
-Read-only subscription portal for a 3x-ui (MHSanaei) panel. `server/` proxies the panel API and emits `vless://` links; `client/` renders the RTL Persian subscription page.
+This repository contains a Rust backend and a React/Vite frontend for a read-only
+3x-ui (MHSanaei) subscription portal. The backend communicates only with the
+3x-ui Panel API; it does not fetch from the 3x-ui Subscription Service.
 
-## Project Structure & Module Organization
+## Project Structure
 
-- `server/index.js` — Express app, routes (`/sub/:token`, `/api/client/:token`, `/api/health`), static serving of `client/dist`.
-- `server/xuiService.js` — panel login, cookie session, TTL cache, `vless://` builder. Keep all panel I/O here.
-- `client/src/` — `App.jsx`, `components/` (PascalCase files), `hooks/`, `lib/` (pure helpers), `index.css` (Tailwind layers).
-- Root — `Dockerfile`, `docker-compose.yml`, `.env.example`, `README.md`.
+- `server-rs/` — Rust/Axum backend, panel API client, tests, and Cargo files.
+- `client/` — React/Vite frontend. Avoid changing it unless the task requires it.
+- `.github/workflows/ci.yml` — frontend build and Rust formatting/test/release checks.
+- Root — `Dockerfile`, `docker-compose.yml`, `.env.example`, and `README.md`.
 
-No test, lint, or format tooling is installed yet.
+## Build and Test
 
-## Build, Test, and Development Commands
+```powershell
+Push-Location client
+npm ci
+npm run build
+Pop-Location
 
-```bash
-cd client && npm ci && npm run build   # required: server serves client/dist
-cd server && npm ci && npm start       # http://localhost:3000
-cd server && npm run dev               # watch mode
-cd client && npm run dev               # Vite :5173, proxies /api and /sub
-docker compose up -d --build           # needs a local .env
+Push-Location server-rs
+cargo fmt --check
+cargo test --locked
+cargo build --release --locked
+Pop-Location
+
+docker compose up -d --build
 ```
 
-`server/index.js` resolves `../client/dist`, so do not change that relative path without updating the Dockerfile copy target.
+The Docker build compiles the frontend and backend in separate stages. The Rust
+server serves the generated `client/dist` SPA.
 
-## Coding Style & Naming Conventions
+## Conventions and Security
 
-- 2-space indent, single quotes, semicolons, trailing commas, `'use strict'` in server files.
-- `server/` is CommonJS (`require`/`module.exports`); `client/` is ESM.
-- `PascalCase` components, `camelCase` functions/variables, `useX` hooks, `SCREAMING_SNAKE_CASE` module constants.
-- Match the existing Persian copy and RTL markup (`dir="rtl"`, `Vazirmatn`).
-
-## Testing Guidelines
-
-There is no framework or coverage gate. When adding tests, prefer `node:test` for `server/` logic and Vitest for `client/`; name files `*.test.js`. At minimum assert the privacy invariant: `/api/client/:token` returns only `email, enable, upload, download, total, expiryTime, subscriptionUrl, vlessUri` and never other clients or panel data.
-
-## Commit & Pull Request Guidelines
-
-The repository has no commit history yet (initial commit pending). Use Conventional Commits, e.g. `feat(server): cache inbound list`, `fix(client): countdown overflow on 360px`. Pull requests should state the change, affected endpoints or components, and how it was verified; include screenshots for UI changes and link related issues.
-
-## Security & Configuration Tips
-
-- Never commit `.env`; document new keys in `.env.example` and `README.md`.
-- `process.env` wins over `.env` (dotenv uses `override: false`) — rely on that in Docker.
-- Set `PUBLIC_BASE_URL` and `VLESS_HOST` in production; links are built from them, not from request headers.
-- Do not log credentials, cookies, or full client records.
+- Keep frontend changes isolated to `client/` and preserve its existing API contract.
+- Never log credentials, API tokens, cookies, CSRF values, raw client IPs, or full
+  panel client records.
+- Never fetch a subscription URL or make a request to the 3x-ui Subscription Service.
+- Keep secrets in an untracked `.env`; document supported settings in `.env.example`.
+- Preserve the exact `subId`-only lookup rule and never expose raw IP addresses.

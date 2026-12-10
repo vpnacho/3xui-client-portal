@@ -1,124 +1,348 @@
 # 3x-ui Client Portal
 
-[![CI / Build & Test](https://github.com/vpnacho/3xui-client-portal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vpnacho/3xui-client-portal/actions/workflows/ci.yml)
+**A privacy-minded, read-only subscription portal for 3x-ui v3.12.0.**
 
-Read-only subscription portal for a [3x-ui (MHSanaei)](https://github.com/MHSanaei/3x-ui) panel.
-The backend is Rust (`axum`/`reqwest`/`tokio`) and uses the authenticated Panel API only.
-It never fetches the 3x-ui Subscription Service or any public subscription URL.
+[![Build & test](https://github.com/vpnacho/3xui-client-portal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vpnacho/3xui-client-portal/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/backend-Rust-orange?logo=rust)
+![React + Vite](https://img.shields.io/badge/frontend-React%20%2B%20Vite-646CFF?logo=vite)
+![Docker](https://img.shields.io/badge/deploy-Docker-2496ED?logo=docker)
 
-- `server-rs/` - Rust API server, panel client, privacy-safe IP aggregation.
-- `server/` - legacy Node implementation retained during migration; not used by the Docker image.
-- `client/` - React + Vite + Tailwind subscription page (RTL, Persian UI).
+**Languages:** [English](#english) | [فارسی](#فارسی)
 
-## Endpoints
+<a id="english"></a>
+## English
 
-| Route | Purpose |
+### Overview
+
+3x-ui Client Portal provides a Persian/RTL-friendly web page and subscription
+endpoint for clients managed by a [3x-ui (MHSanaei)](https://github.com/MHSanaei/3x-ui)
+panel. The Rust backend uses the **3x-ui v3.12.0 Panel API only**. It does not
+contact the Subscription Service, port `2087`, or any public subscription URL.
+
+### Features
+
+- **Domain-agnostic URLs:** builds the displayed subscription URL from
+  `X-Forwarded-Proto` and `X-Forwarded-Host` (falling back to `Host`). An optional
+  `PUBLIC_SUB_URL` can override the derived origin. The URL is display/copy data,
+  never a network destination.
+- **Panel API authentication:** supports static `PANEL_API_TOKEN` Bearer auth;
+  username/password login with cookie and CSRF rotation is the fallback.
+- **Private client lookup:** exact `subId` matching only. Panel email addresses
+  are never accepted as lookup keys.
+- **Dual-mode subscription route:** `/{SUB_PATH}/{subId}` serves the SPA to
+  browsers requesting HTML. Other clients receive Base64-encoded Panel API
+  configuration links with `Subscription-Userinfo` and profile headers.
+- **Privacy-safe connections:** obtains client IP history from the Panel API,
+  deduplicates addresses, and computes country counts locally with MaxMind GeoIP.
+  Raw IP addresses are never included in an API response.
+- **Abuse protection:** in-memory IP rate limiting, trusted reverse-proxy address
+  extraction, security headers, and structured runtime logs.
+- **Customizable portal:** Persian RTL UI, announcement banner, title, and footer.
+
+### Tech stack
+
+| Layer | Technologies |
 | --- | --- |
-| `GET /{SUB_PATH}/:token` | Browser gets the SPA; other clients get Panel API configs, base64 encoded, with usage/profile headers. |
-| `GET /api/client/:token` | JSON for the subscription page (`404` when the token is unknown): usage, expiry, every config, live online state and per-country connection counts. |
-| `GET /api/public-config` | Appearance settings only (title, announcement, footer, home lookup, refresh interval). No panel data. |
-| `GET /api/health`, `GET /health` | Liveness probes. |
+| Backend | Rust, Axum, Tokio, Reqwest, Serde, MaxMindDB |
+| Frontend | React, Vite |
+| Deployment | Multi-stage Docker build, Docker Compose |
 
-### Privacy invariants
+### Quick start with Docker Compose
 
-- Raw client IPs never leave the server. `/api/client/:token` exposes only
-  `{ connections, countries: [{ code, name, count }] }`.
-- The response contains only `email, enable, upload, download, total,
-  expiryTime, subscriptionUrl, vlessUri, configs, online, connections,
-  countries` — never another client, never panel internals.
-- Subscription lookups match exact `subId` only; email lookups are rejected.
+1. Copy the example configuration and edit it:
 
-### Abuse protection
+   ```sh
+   cp .env.example .env
+   ```
 
-The token routes share an in-memory IP limiter: 12 requests/minute by default;
-after more than 5 consecutive 4xx responses the IP is blocked for 15 minutes.
-`TRUST_PROXY` defaults to one trusted proxy hop (forwarded client address).
+   On PowerShell:
 
-## Configuration
+   ```powershell
+   Copy-Item .env.example .env
+   ```
 
-Copy the example file and fill in the panel details:
+2. Set `PANEL_URL` to the full panel base URL, including any panel URL prefix.
+   Prefer a static API token:
 
-```bash
+   ```dotenv
+   PANEL_URL=https://panel.example.com:2053/your-panel-prefix
+   PANEL_API_TOKEN=replace-with-your-3x-ui-api-token
+   SUB_PATH=sub
+   TRUST_PROXY=1
+   ```
+
+   With `PANEL_API_TOKEN` set, `PANEL_USERNAME` and `PANEL_PASSWORD` are not
+   needed. To use the session fallback instead, leave `PANEL_API_TOKEN` empty and
+   provide both username and password. Never commit `.env`.
+
+3. Start the portal:
+
+   ```sh
+   docker compose up -d --build
+   docker compose logs -f xui-portal
+   ```
+
+   The portal listens on port `3000` inside the container. `PORT` in `.env`
+   controls the host-side published port in the supplied Compose file.
+
+#### Optional country database
+
+Without a MaxMind GeoLite2 Country database, connections are counted under the
+unknown (`XX`) country code. To enable country names/codes, obtain a
+`GeoLite2-Country.mmdb` database and mount it read-only. Add the following under
+the `xui-portal` service in `docker-compose.yml`:
+
+```yaml
+    environment:
+      PORT: "3000"
+      GEOIP_DB: /app/GeoLite2-Country.mmdb
+    volumes:
+      - ./GeoLite2-Country.mmdb:/app/GeoLite2-Country.mmdb:ro
+```
+
+Keep any existing service environment entries when adding these lines.
+
+### Reverse proxy setup
+
+For NPMplus, Nginx, or another trusted reverse proxy, forward the original
+request host and scheme so generated URLs use the public domain. For Nginx, the
+relevant proxy headers are:
+
+```nginx
+proxy_set_header Host              $host;
+proxy_set_header X-Forwarded-Host  $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+```
+
+Keep `TRUST_PROXY=1` only when requests reach the app through a proxy you control.
+Do not expose the backend directly to untrusted networks while trusting spoofable
+forwarded headers. The application uses the rightmost valid X-Forwarded-For hop
+or `CF-Connecting-IP` for rate-limit buckets.
+
+### Routes
+
+| Route | Behavior |
+| --- | --- |
+| `GET /{SUB_PATH}/{subId}` | Browser: SPA HTML. Subscription client: Base64 links and profile/usage headers. |
+| `GET /api/client/{subId}` | Client usage, expiry, online state, configs, and country aggregates. |
+| `GET /api/public-config` | Public UI settings; contains no panel client records. |
+| `GET /health` and `GET /api/health` | Health checks. |
+
+Lookups are exact `subId` matches; submitting a panel email returns `404`.
+Subscription configurations are fetched from the Panel API
+`/panel/api/clients/subLinks/{subId}`. There are no outbound subscription URL
+requests.
+
+### Local development and verification
+
+Build the frontend:
+
+```sh
+cd client
+npm ci
+npm run build
+```
+
+Check and test the Rust backend:
+
+```sh
+cd server-rs
+cargo fmt --check
+cargo test --locked
+cargo build --release --locked
+```
+
+Run the app with `cargo run --release` from `server-rs/` after building the
+frontend. The server serves `client/dist`; configure `CLIENT_DIST` if the build
+directory is elsewhere.
+
+### Security, privacy, and licensing
+
+- Use HTTPS for the portal and panel. Keep panel tokens/passwords in a secret
+  manager or untracked `.env`.
+- `PANEL_INSECURE_TLS=true` disables panel certificate verification; use it only
+  for a deliberate private/self-signed certificate setup.
+- Client lookups use `subId` only. Raw IP addresses are processed in memory for
+  deduplication and country aggregation, and are not serialized into responses.
+- The project is licensed under **GNU AGPL-3.0**. Preserve the `VPNacho` and
+  project copyright/license notices when redistributing. If you modify the
+  program and make it available for network use, AGPL-3.0 requires users to be
+  offered the corresponding source code under the license terms. Do not remove
+  or misrepresent the upstream attribution.
+- Redistributing without preserving the required source attribution, or
+  providing a modified network service without its corresponding source offer,
+  violates the applicable AGPL-3.0 conditions.
+
+Copyright (C) 2026 VPNacho. See [LICENSE](LICENSE).
+
+<a id="فارسی"></a>
+<div dir="rtl" align="right">
+
+## فارسی
+
+### معرفی
+
+پرتال **3x-ui Client Portal** یک صفحهٔ اشتراک فارسی و راست‌چین برای کاربران پنل
+3x-ui نسخهٔ 3.12.0 است. بک‌اند با Rust نوشته شده و فقط از **Panel API** استفاده
+می‌کند؛ هیچ درخواستی به سرویس Subscription، پورت `2087` یا آدرس عمومی اشتراک
+ارسال نمی‌شود.
+
+### امکانات
+
+- **آدرس مستقل از دامنه:** آدرس نمایشی اشتراک از هدرهای
+  `X-Forwarded-Proto` و `X-Forwarded-Host` و در صورت نبود آن‌ها از `Host` ساخته
+  می‌شود. متغیر اختیاری `PUBLIC_SUB_URL` می‌تواند مبدأ را جایگزین کند. این آدرس
+  فقط برای نمایش، کپی و QR است و هرگز مقصد درخواست شبکه نیست.
+- **احراز هویت پنل:** پشتیبانی از توکن ثابت `PANEL_API_TOKEN` با Bearer؛ در صورت
+  خالی بودن آن، ورود با نام کاربری/گذرواژه و نشست کوکی/CSRF استفاده می‌شود.
+- **جست‌وجوی امن:** جست‌وجو فقط با تطبیق دقیق `subId` انجام می‌شود و ایمیل پنل
+  به‌عنوان کلید جست‌وجو پذیرفته نیست.
+- **مسیر دوحالتهٔ اشتراک:** مسیر `/{SUB_PATH}/{subId}` برای مرورگر HTML و SPA را
+  نمایش می‌دهد؛ کلاینت‌های VPN لینک‌های پنل را به‌شکل Base64 همراه با هدرهای
+  `Subscription-Userinfo` و اطلاعات پروفایل دریافت می‌کنند.
+- **حریم خصوصی اتصال‌ها:** تاریخچهٔ IP از Panel API گرفته و به‌صورت محلی
+  یکتا‌سازی و با MaxMind GeoIP دسته‌بندی می‌شود. آدرس خام IP در هیچ پاسخ API
+  منتشر نمی‌شود.
+- **محافظت در برابر سوءاستفاده:** محدودیت نرخ درخواست، پشتیبانی از IP پراکسی
+  مورداعتماد، هدرهای امنیتی و گزارش‌های اجرایی ساخت‌یافته.
+- **رابط فارسی:** طراحی راست‌چین و امکان تنظیم عنوان، بنر اطلاعیه و اطلاعات پایین
+  صفحه.
+
+### فناوری‌ها
+
+| بخش | فناوری |
+| --- | --- |
+| بک‌اند | Rust، Axum، Tokio، Reqwest، Serde، MaxMindDB |
+| فرانت‌اند | React، Vite |
+| استقرار | ساخت چندمرحله‌ای Docker و Docker Compose |
+
+### شروع سریع با Docker Compose
+
+۱. فایل نمونه را کپی و تنظیم کنید:
+
+```sh
 cp .env.example .env
 ```
 
-| Variable | Description |
-| --- | --- |
-| `PORT` | Listener/healthcheck port (defaults to `3000`). |
-| `SUB_PATH` | Public subscription path segment (defaults to `sub`). |
-| `PUBLIC_SUB_URL` | Optional fixed display URL origin; otherwise derives from trusted proxy headers and `Host`. Never fetched. |
-| `PANEL_URL` | Full panel base URL **including** the secret path, e.g. `https://panel.example.com:2053/secretpath`. |
-| `PANEL_USERNAME`, `PANEL_PASSWORD` | Panel login. |
-| `PANEL_TIMEOUT_MS` | Panel request timeout, default `20000`. |
-| `PANEL_INSECURE_TLS` | Allow invalid panel certificates only when explicitly true. |
-| `NODE_TLS_REJECT_UNAUTHORIZED=0` | Compatibility opt-in for invalid panel certificates. |
-| `CACHE_TTL_SECONDS` | In-memory client-list TTL, default `15`. |
-| `GEOIP_DB` | Optional path to a MaxMind GeoLite2 Country database. |
-| `TRUST_PROXY` | Trust forwarded client IP headers for rate limiting (default enabled/one proxy). |
-| `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX_REQUESTS` | Public token request window and cap. |
-| `RATE_LIMIT_FAILURE_THRESHOLD`, `RATE_LIMIT_BLOCK_MS` | Consecutive failure threshold and block duration. |
-| `APP_TITLE` | Page title (browser tab and header). |
-| `ANNOUNCEMENT_ENABLED` | Show the announcement card (`true`/`false`). |
-| `ANNOUNCEMENT_TITLE`, `ANNOUNCEMENT_TEXT` | Announcement copy. |
-| `FOOTER_AUTHOR_NAME`, `FOOTER_AUTHOR_URL` | Footer credit and its link. |
-| `ENABLE_HOME_LOOKUP` | Show the subscription lookup form on `/`. |
-| `PROFILE_UPDATE_INTERVAL` | `Profile-Update-Interval` header in hours (`1`-`720`). |
+در PowerShell:
 
-The Rust server reads environment variables and a local `.env` fallback.
-
-### Connection details come from the panel
-
-Links are built straight from the panel: `externalProxy` (address, port, SNI)
-when the inbound defines one, otherwise the inbound `listen`/`port`. There is no
-host override any more, so the address shown in the panel is the address clients
-receive. If the panel listens on `0.0.0.0`/`127.0.0.1`, set a public
-`externalProxy` (or the `listen` address) in the panel itself.
-
-Sizes are taken as the panel reports them: `stats.total` is already **bytes**,
-so a 5 GB plan renders as `5 GB`.
-
-## Run with Docker Compose
-
-`.env` must exist next to `docker-compose.yml` before the first start, because
-`env_file` is read by Compose itself:
-
-```bash
-cp .env.example .env   # then edit the panel URL and credentials
+```powershell
+Copy-Item .env.example .env
 ```
 
-```bash
-# Build and start in the background
+۲. آدرس کامل پنل را در `PANEL_URL` قرار دهید. استفاده از توکن ثابت پیشنهاد
+می‌شود:
+
+```dotenv
+PANEL_URL=https://panel.example.com:2053/your-panel-prefix
+PANEL_API_TOKEN=توکن-واقعی-پنل
+SUB_PATH=sub
+TRUST_PROXY=1
+```
+
+با تنظیم `PANEL_API_TOKEN` نیازی به `PANEL_USERNAME` و `PANEL_PASSWORD` نیست.
+برای روش ورود نشست‌محور، توکن را خالی بگذارید و نام کاربری و گذرواژه را تنظیم
+کنید. فایل `.env` را در مخزن منتشر نکنید.
+
+۳. سرویس را اجرا و گزارش‌ها را مشاهده کنید:
+
+```sh
 docker compose up -d --build
-
-# Follow logs
 docker compose logs -f xui-portal
-
-# Update after pulling changes: rebuild and recreate the container
-docker compose up -d --build --force-recreate
-
-# Stop the service
-docker compose down
 ```
 
-The build needs the internet once (npm registry). Put the whole project
-directory on the server; `client/dist` is produced inside the image, so it does
-not need to be committed or copied.
+پورت داخل کانتینر `3000` است. در Compose فعلی مقدار `PORT` پورت سمت میزبان را
+تنظیم می‌کند.
 
-## Run without Docker
+#### پایگاه دادهٔ اختیاری کشورها
 
-```bash
-# Build the existing frontend
-cd client && npm ci && npm run build
+بدون دیتابیس MaxMind GeoLite2 Country، اتصال‌ها با کد کشور ناشناخته (`XX`)
+محاسبه می‌شوند. برای فعال‌کردن کشورها، فایل مجاز
+`GeoLite2-Country.mmdb` را تهیه و به‌شکل فقط‌خواندنی mount کنید. این بخش را زیر
+سرویس `xui-portal` در `docker-compose.yml` اضافه کنید:
 
-# Backend
-cd ../server-rs && cargo run --release
+```yaml
+    environment:
+      PORT: "3000"
+      GEOIP_DB: /app/GeoLite2-Country.mmdb
+    volumes:
+      - ./GeoLite2-Country.mmdb:/app/GeoLite2-Country.mmdb:ro
 ```
 
-Run backend tests with `cd server-rs && cargo test`. For country names/counts,
-mount a MaxMind GeoLite2 Country database and set `GEOIP_DB`; without it, valid
-addresses are counted under `XX`. Raw IPs are never serialized.
+هنگام افزودن این تنظیمات، ورودی‌های موجود سرویس را حفظ کنید.
 
-Migration note for `nacho-nu`: remove any `XUI_SUB_URL` configuration and the
-old Subscription-service port exposure/host mapping. `PUBLIC_SUB_URL` is an
-optional string-generation override, not a network destination. The built-in
-`--healthcheck` probes `/health` locally.
+### تنظیم پراکسی معکوس
+
+در NPMplus، Nginx یا پراکسی مورداعتماد دیگر، دامنه و پروتکل اصلی را به برنامه
+منتقل کنید تا آدرس اشتراک با دامنهٔ عمومی ساخته شود. نمونهٔ تنظیم Nginx:
+
+```nginx
+proxy_set_header Host              $host;
+proxy_set_header X-Forwarded-Host  $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+```
+
+`TRUST_PROXY=1` را فقط زمانی فعال کنید که درخواست‌ها از پراکسی تحت کنترل شما
+عبور می‌کنند. اگر هدرهای ارسالی کاربر قابل جعل باشند، برنامه را مستقیم در
+دسترس شبکهٔ غیرقابل‌اعتماد قرار ندهید. برای محدودیت نرخ، آخرین IP معتبر در
+`X-Forwarded-For` یا هدر `CF-Connecting-IP` استفاده می‌شود.
+
+### مسیرها
+
+| مسیر | عملکرد |
+| --- | --- |
+| `GET /{SUB_PATH}/{subId}` | مرورگر: SPA؛ کلاینت اشتراک: لینک‌های Base64 و هدرهای مصرف/پروفایل |
+| `GET /api/client/{subId}` | مصرف، انقضا، وضعیت آنلاین، تنظیمات و آمار کشور |
+| `GET /api/public-config` | تنظیمات عمومی رابط، بدون اطلاعات کاربران پنل |
+| `GET /health` و `GET /api/health` | بررسی سلامت سرویس |
+
+شناسه فقط با `subId` دقیق تطبیق داده می‌شود و جست‌وجو با ایمیل پنل پاسخ `404`
+می‌دهد. تنظیمات اتصال از مسیر
+`/panel/api/clients/subLinks/{subId}` در Panel API دریافت می‌شوند؛ هیچ درخواست
+خارجی به URL اشتراک انجام نمی‌شود.
+
+### توسعه و آزمون محلی
+
+ساخت فرانت‌اند:
+
+```sh
+cd client
+npm ci
+npm run build
+```
+
+بررسی و آزمون بک‌اند Rust:
+
+```sh
+cd server-rs
+cargo fmt --check
+cargo test --locked
+cargo build --release --locked
+```
+
+پس از ساخت فرانت‌اند، از پوشهٔ `server-rs/` دستور `cargo run --release` را
+اجرا کنید. سرور فایل‌های `client/dist` را ارائه می‌دهد؛ در صورت نیاز مسیر
+`CLIENT_DIST` را تغییر دهید.
+
+### امنیت، حریم خصوصی و مجوز
+
+- برای پرتال و پنل از HTTPS استفاده کنید و توکن/گذرواژه را در secret manager یا
+  فایل محلیِ ثبت‌نشدهٔ `.env` نگه دارید.
+- `PANEL_INSECURE_TLS=true` اعتبارسنجی گواهی پنل را غیرفعال می‌کند؛ فقط برای
+  گواهی خصوصی یا self-signed و با آگاهی از ریسک استفاده شود.
+- جست‌وجو فقط با `subId` انجام می‌شود. IP خام فقط در حافظه برای یکتا‌سازی و
+  تجمیع کشور پردازش شده و در پاسخ‌ها قرار نمی‌گیرد.
+- این پروژه تحت مجوز **GNU AGPL-3.0** منتشر شده است. هنگام بازنشر، اعلان‌های
+  حق‌نشر و مجوز مربوط به `VPNacho` و پروژه را حفظ کنید. اگر نسخهٔ تغییر‌یافته را
+  از طریق شبکه در اختیار کاربران می‌گذارید، طبق شرایط AGPL-3.0 باید کد منبع
+  متناظر را نیز در دسترس آنان قرار دهید. انتساب منبع را حذف یا نادرست معرفی
+  نکنید.
+- بازنشر بدون حفظ انتساب لازم به منبع، یا ارائهٔ نسخهٔ تغییر‌یافته از طریق شبکه
+  بدون فراهم‌کردن کد منبع متناظر، شرایط مجوز AGPL-3.0 را نقض می‌کند.
+
+حق‌نشر © ۲۰۲۶ VPNacho. متن کامل در فایل [LICENSE](LICENSE) قرار دارد.
+
+</div>
