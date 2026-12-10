@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     env,
+    hash::{Hash, Hasher},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -160,6 +161,7 @@ struct Panel {
     origin: String,
     username: String,
     password: String,
+    api_token: String,
     client: Client,
     auth: Mutex<Auth>,
     cache: Mutex<Option<(Instant, Vec<Value>, Vec<String>, usize)>>,
@@ -292,6 +294,7 @@ impl Panel {
             origin,
             username: env_string("PANEL_USERNAME", ""),
             password: env_string("PANEL_PASSWORD", ""),
+            api_token: env_string("PANEL_API_TOKEN", "").trim().to_string(),
             client,
             auth: Mutex::new(Auth::default()),
             cache: Mutex::new(None),
@@ -352,6 +355,9 @@ impl Panel {
     }
 
     async fn request(&self, method: Method, path: &str, form: bool) -> Result<Value, String> {
+        if !self.api_token.is_empty() {
+            return self.request_with_api_token(method, path, form).await;
+        }
         let mut auth = self.auth.lock().await;
         if !auth.logged_in {
             self.login_locked(&mut auth).await?;
@@ -410,7 +416,9 @@ impl Panel {
                     let auth_status =
                         matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
                     if auth_status || redirected_to_login {
+                        log_panel_failure(path, &format!("http_{}", status.as_u16()), "relogin");
                         if auth_retry {
+                            log_panel_failure(path, "session_rejected", "none");
                             return Err("panel authorization rejected after refresh".into());
                         }
                         auth.csrf.clear();
@@ -420,6 +428,15 @@ impl Panel {
                         continue;
                     }
                     if status.is_server_error() {
+                        log_panel_failure(
+                            path,
+                            &format!("http_{}", status.as_u16()),
+                            if transient_retry {
+                                "exhausted"
+                            } else {
+                                "retry"
+                            },
+                        );
                         if transient_retry {
                             return Err(format!("panel HTTP {}", status));
                         }
@@ -428,6 +445,7 @@ impl Panel {
                         continue;
                     }
                     if !status.is_success() {
+                        log_panel_failure(path, &format!("http_{}", status.as_u16()), "none");
                         return Err(format!("panel HTTP {}", status));
                     }
 
@@ -437,6 +455,7 @@ impl Panel {
                     let body = match response.bytes().await {
                         Ok(body) => body,
                         Err(_) if !transient_retry => {
+                            log_panel_failure(path, "response_decode", "relogin_retry");
                             transient_retry = true;
                             auth.csrf.clear();
                             auth.logged_in = false;
@@ -444,7 +463,10 @@ impl Panel {
                             tokio::time::sleep(Duration::from_millis(250)).await;
                             continue;
                         }
-                        Err(_) => return Err("panel response decode error".into()),
+                        Err(_) => {
+                            log_panel_failure(path, "response_decode", "exhausted");
+                            return Err("panel response decode error".into());
+                        }
                     };
                     let json_content_type =
                         content_type.contains("application/json") || content_type.contains("+json");
@@ -456,6 +478,15 @@ impl Panel {
                     let payload = match parsed {
                         Some(value) => value,
                         None => {
+                            log_panel_failure(
+                                path,
+                                "non_json_response",
+                                if auth_retry {
+                                    "exhausted"
+                                } else {
+                                    "relogin_retry"
+                                },
+                            );
                             if auth_retry {
                                 return Err(
                                     "panel returned a non-JSON response after session refresh"
@@ -470,6 +501,15 @@ impl Panel {
                         }
                     };
                     if payload.get("success").and_then(Value::as_bool) == Some(false) {
+                        log_panel_failure(
+                            path,
+                            "success_false",
+                            if auth_retry {
+                                "exhausted"
+                            } else {
+                                "relogin_retry"
+                            },
+                        );
                         if auth_retry {
                             return Err("panel rejected the refreshed session".into());
                         }
@@ -482,6 +522,24 @@ impl Panel {
                     return Ok(payload);
                 }
                 Err(error) => {
+                    let kind = if is_connection_reset(&error) {
+                        "connection_reset"
+                    } else if error.is_timeout() {
+                        "timeout"
+                    } else if error.is_connect() {
+                        "connect"
+                    } else {
+                        "transport"
+                    };
+                    log_panel_failure(
+                        path,
+                        kind,
+                        if transient_retry {
+                            "exhausted"
+                        } else {
+                            "retry"
+                        },
+                    );
                     if transient_retry {
                         return Err(if is_connection_reset(&error) {
                             "panel connection failed after retry".into()
@@ -496,6 +554,126 @@ impl Panel {
                         self.login_locked(&mut auth).await?;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+
+    async fn request_with_api_token(
+        &self,
+        method: Method,
+        path: &str,
+        form: bool,
+    ) -> Result<Value, String> {
+        let mut transient_retry = false;
+        loop {
+            let url = format!("{}{}", self.base, path);
+            let mut req = self
+                .client
+                .request(method.clone(), &url)
+                .header(header::ACCEPT, "application/json")
+                .bearer_auth(&self.api_token);
+            if method == Method::POST {
+                req = req
+                    .header(header::ORIGIN, &self.origin)
+                    .header(header::REFERER, format!("{}/panel/clients", self.base))
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded; charset=UTF-8",
+                    );
+                req = if form {
+                    req.form(&[("page", "1")])
+                } else {
+                    req.body("")
+                };
+            }
+            match req.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+                        log_panel_failure(
+                            path,
+                            &format!("http_{}", status.as_u16()),
+                            if transient_retry {
+                                "exhausted"
+                            } else {
+                                "retry"
+                            },
+                        );
+                        if !transient_retry {
+                            transient_retry = true;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                        return Err(format!("panel HTTP {}", status));
+                    }
+                    if !status.is_success() {
+                        log_panel_failure(path, &format!("http_{}", status.as_u16()), "none");
+                        return Err(format!("panel HTTP {}", status));
+                    }
+                    let body = match response.bytes().await {
+                        Ok(body) => body,
+                        Err(error) => {
+                            let kind = if is_connection_reset(&error) {
+                                "connection_reset"
+                            } else if error.is_timeout() {
+                                "timeout"
+                            } else {
+                                "response_decode"
+                            };
+                            log_panel_failure(
+                                path,
+                                kind,
+                                if transient_retry {
+                                    "exhausted"
+                                } else {
+                                    "retry"
+                                },
+                            );
+                            if !transient_retry {
+                                transient_retry = true;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                continue;
+                            }
+                            return Err("panel response decode error".into());
+                        }
+                    };
+                    let payload = serde_json::from_slice::<Value>(&body).map_err(|_| {
+                        log_panel_failure(path, "non_json_response", "none");
+                        "invalid panel JSON".to_string()
+                    })?;
+                    if payload.get("success").and_then(Value::as_bool) == Some(false) {
+                        log_panel_failure(path, "success_false", "none");
+                        return Err("panel API rejected request".into());
+                    }
+                    return Ok(payload);
+                }
+                Err(error) => {
+                    let kind = if is_connection_reset(&error) {
+                        "connection_reset"
+                    } else if error.is_timeout() {
+                        "timeout"
+                    } else if error.is_connect() {
+                        "connect"
+                    } else {
+                        "transport"
+                    };
+                    log_panel_failure(
+                        path,
+                        kind,
+                        if transient_retry {
+                            "exhausted"
+                        } else {
+                            "retry"
+                        },
+                    );
+                    if !transient_retry {
+                        transient_retry = true;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    return Err("panel network error".into());
                 }
             }
         }
@@ -750,6 +928,20 @@ fn normalize_ip(s: &str) -> Option<String> {
     })
 }
 
+fn log_panel_failure(path: &str, failure: &str, retry: &str) {
+    let endpoint = if path.starts_with("/panel/api/clients/subLinks/") {
+        "/panel/api/clients/subLinks/:subId"
+    } else if path.starts_with("/panel/api/clients/ips/") {
+        "/panel/api/clients/ips/:email"
+    } else {
+        path.split('?').next().unwrap_or(path)
+    };
+    eprintln!(
+        r#"{{"event":"panel_api_failure","endpoint":"{}","kind":"{}","retry":"{}"}}"#,
+        endpoint, failure, retry
+    );
+}
+
 fn extract_trusted_client_ip(headers: &HeaderMap, trust_proxy: bool) -> Option<String> {
     if !trust_proxy {
         return None;
@@ -982,6 +1174,13 @@ async fn public_rate_limit(
     let path_is_api = path.starts_with("/api/");
     let verdict = limiter.check(&ip).await;
     if let Err(retry_after) = verdict {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ip.hash(&mut hasher);
+        let client_key = format!("{:08x}", hasher.finish() as u32);
+        eprintln!(
+            r#"{{"event":"rate_limit_block","client":"{}","retry_after":{}}}"#,
+            client_key, retry_after
+        );
         let mut response = if path_is_api {
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1063,6 +1262,28 @@ async fn main() {
         client_dist: env_string("CLIENT_DIST", "../client/dist"),
         limiter: RateLimiter::from_env(),
     };
+    let auth_mode = if state.panel.api_token.is_empty() {
+        "session"
+    } else {
+        "api-token"
+    };
+    let geoip_path = env::var("GEOIP_DB").unwrap_or_else(|_| "GeoLite2-Country.mmdb".into());
+    let geoip_status = if maxminddb::Reader::open_readfile(geoip_path).is_ok() {
+        "loaded"
+    } else {
+        "disabled"
+    };
+    eprintln!(
+        r#"{{"event":"server_start","bind":"0.0.0.0:{}","auth_mode":"{}","geoip":"{}","sub_path":"{}"}}"#,
+        port,
+        auth_mode,
+        geoip_status,
+        if state.sub_path.is_empty() {
+            "(root)"
+        } else {
+            &state.sub_path
+        }
+    );
     let app = app_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
@@ -1145,6 +1366,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Mock {
         logins: Arc<AtomicUsize>,
+        clients_pages: Arc<AtomicUsize>,
         ips_calls: Arc<AtomicUsize>,
         reject_first_ips: bool,
         valid_posts: Arc<AtomicUsize>,
@@ -1153,6 +1375,7 @@ mod tests {
         paginate: bool,
         expire_list_once: bool,
         list_calls: Arc<AtomicUsize>,
+        expected_token: String,
     }
 
     async fn login_page() -> impl IntoResponse {
@@ -1187,7 +1410,8 @@ mod tests {
             r#"{"success":true}"#,
         )
     }
-    async fn clients_page() -> impl IntoResponse {
+    async fn clients_page(AxumState(m): AxumState<Mock>) -> impl IntoResponse {
+        m.clients_pages.fetch_add(1, Ordering::SeqCst);
         (
             [(header::CONTENT_TYPE, "text/html")],
             r#"<meta name="csrf-token" content="rotated-csrf">"#,
@@ -1196,7 +1420,16 @@ mod tests {
     async fn paged(
         AxumState(m): AxumState<Mock>,
         Query(params): Query<HashMap<String, String>>,
+        headers: HeaderMap,
     ) -> impl IntoResponse {
+        if !m.expected_token.is_empty() {
+            assert_eq!(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some(format!("Bearer {}", m.expected_token).as_str())
+            );
+        }
         let call = m.list_calls.fetch_add(1, Ordering::SeqCst);
         if m.expire_list_once && call == 0 {
             return (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response();
@@ -1217,10 +1450,34 @@ mod tests {
             json!({"success":true,"obj":{"clients":clients,"total":if m.paginate {101}else{1},"pageSize":100,"summary":{"online":["  @VPNacho "],"onlineCount":1}}}),
         ).into_response()
     }
-    async fn links() -> impl IntoResponse {
+    async fn links(AxumState(m): AxumState<Mock>, headers: HeaderMap) -> impl IntoResponse {
+        if !m.expected_token.is_empty() {
+            assert_eq!(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some(format!("Bearer {}", m.expected_token).as_str())
+            );
+        }
         Json(json!({"success":true,"obj":["vless://uuid@host:443?type=ws&security=tls#main"]}))
     }
     async fn ips(AxumState(m): AxumState<Mock>, headers: HeaderMap) -> impl IntoResponse {
+        if !m.expected_token.is_empty() {
+            assert_eq!(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some(format!("Bearer {}", m.expected_token).as_str())
+            );
+            assert_eq!(
+                headers
+                    .get("x-requested-with")
+                    .and_then(|v| v.to_str().ok()),
+                Some("XMLHttpRequest")
+            );
+            m.ips_calls.fetch_add(1, Ordering::SeqCst);
+            return Json(json!({"success":true,"obj":[]})).into_response();
+        }
         let expected_origin = headers
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
@@ -1263,6 +1520,15 @@ mod tests {
         paginate: bool,
         expire_list_once: bool,
     ) -> (Arc<Panel>, Mock, tokio::task::JoinHandle<()>) {
+        mock_panel_with_token(reject_first_ips, paginate, expire_list_once, "").await
+    }
+
+    async fn mock_panel_with_token(
+        reject_first_ips: bool,
+        paginate: bool,
+        expire_list_once: bool,
+        api_token: &str,
+    ) -> (Arc<Panel>, Mock, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -1271,6 +1537,7 @@ mod tests {
             origin: base.clone(),
             paginate,
             expire_list_once,
+            expected_token: api_token.to_string(),
             ..Mock::default()
         };
         let router = Router::new()
@@ -1290,6 +1557,7 @@ mod tests {
             origin: base,
             username: "u".into(),
             password: "p".into(),
+            api_token: api_token.into(),
             client: Client::builder()
                 .cookie_store(true)
                 .redirect(reqwest::redirect::Policy::none())
@@ -1379,6 +1647,70 @@ mod tests {
         assert_eq!(data.get("email").and_then(Value::as_str), Some("@VPNacho"));
         assert_eq!(mock.list_calls.load(Ordering::SeqCst), 2);
         assert_eq!(mock.logins.load(Ordering::SeqCst), 2);
+        http_task.abort();
+        panel_task.abort();
+    }
+
+    #[tokio::test]
+    async fn api_token_auth_skips_session_flow_and_serves_both_public_routes() {
+        let token = "test-panel-api-token";
+        let (panel, mock, panel_task) = mock_panel_with_token(false, false, false, token).await;
+        let public = PublicConfig {
+            app_title: "Portal".into(),
+            announcement: Announcement {
+                enabled: false,
+                title: String::new(),
+                text: String::new(),
+            },
+            footer: Footer {
+                author_name: String::new(),
+                author_url: String::new(),
+            },
+            enable_home_lookup: true,
+            profile_update_interval: 12,
+            sub_path: "cars".into(),
+        };
+        let app = app_router(AppState {
+            panel,
+            public,
+            sub_path: "cars".into(),
+            public_sub_url: String::new(),
+            client_dist: "../client/dist".into(),
+            limiter: RateLimiter::from_env(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = Client::new();
+        let client_response = http
+            .get(format!("http://{addr}/api/client/zb022q9umyu7lb05"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(client_response.status(), StatusCode::OK);
+        let client_json: Value =
+            serde_json::from_slice(&client_response.bytes().await.unwrap()).unwrap();
+        assert_eq!(
+            client_json.get("email").and_then(Value::as_str),
+            Some("@VPNacho")
+        );
+        let subscription_response = http
+            .get(format!("http://{addr}/cars/zb022q9umyu7lb05"))
+            .header(header::ACCEPT, "*/*")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(subscription_response.status(), StatusCode::OK);
+        assert!(!STANDARD
+            .decode(subscription_response.bytes().await.unwrap())
+            .unwrap()
+            .is_empty());
+        assert_eq!(mock.logins.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.clients_pages.load(Ordering::SeqCst), 0);
+        assert!(mock.list_calls.load(Ordering::SeqCst) >= 1);
+        assert!(mock.ips_calls.load(Ordering::SeqCst) >= 1);
         http_task.abort();
         panel_task.abort();
     }
